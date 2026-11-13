@@ -193,6 +193,7 @@ dependencies = [
  "getrandom 0.3.4",
  "jsonschema",
  "serde_json",
+ "smallvec",
  "zeroize",
 ]
 
