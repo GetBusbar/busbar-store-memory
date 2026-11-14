@@ -40,6 +40,9 @@ struct State {
     now: Option<u64>,
     #[cfg(test)]
     elapsed: Option<Duration>,
+    /// Receipts examined by collection, to prove its per-commit cost.
+    #[cfg(test)]
+    receipt_visits: u64,
 }
 /// Ephemeral neutral primitive backend, with one serialization guard.
 pub(crate) struct MemoryV4 {
@@ -66,6 +69,13 @@ fn protected(source: &[u8], _own: &Own) -> Result<Value, Failure> {
         .map_err(|_| Failure::Overloaded)?;
     v.extend_from_slice(source);
     Ok(Secret::held(std::mem::take(&mut *value)))
+}
+#[cfg(test)]
+impl State {
+    /// Slots held by receipt bookkeeping, whether occupied or not.
+    fn receipt_slots(&self) -> usize {
+        self.receipts.capacity()
+    }
 }
 impl State {
     fn get(&self, namespace: [u8; 16], key: &[u8]) -> Option<&Value> {
@@ -544,7 +554,13 @@ impl MemoryV4 {
     fn collect_receipts(&self, s: &mut State) {
         let elapsed = self.elapsed(s);
         let records = &s.records;
+        #[cfg(test)]
+        let visits = &mut s.receipt_visits;
         s.receipts.retain(|(writer, _), r| {
+            #[cfg(test)]
+            {
+                *visits += 1;
+            }
             if elapsed.saturating_sub(r.applied) < Duration::from_secs(86400) {
                 return true;
             }
