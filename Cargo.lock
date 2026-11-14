@@ -354,6 +354,7 @@ name = "busbar-store-memory"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
+ "foldhash",
  "futures",
  "getrandom 0.3.4",
  "jsonschema",
