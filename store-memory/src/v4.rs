@@ -9,7 +9,7 @@ use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 busbar_contract::own_seal!(Own);
@@ -90,7 +90,7 @@ pub(crate) struct MemoryV4 {
     info: BackendInfo,
     budget: usize,
     started: Instant,
-    state: RwLock<State>,
+    state: Mutex<State>,
 }
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
     let mut v = Vec::new();
@@ -150,17 +150,12 @@ enum InspectedState {
 }
 
 impl MemoryV4 {
-    /// Exclusive access: every commit, and anything that must exclude all readers.
-    fn guard(&self) -> Result<std::sync::RwLockWriteGuard<'_, State>, Failure> {
-        self.state.write().map_err(|_| Failure::Unavailable)
-    }
-    /// Shared access for read-only primitives; commits still exclude every reader.
-    fn shared(&self) -> Result<std::sync::RwLockReadGuard<'_, State>, Failure> {
-        self.state.read().map_err(|_| Failure::Unavailable)
+    fn guard(&self) -> Result<std::sync::MutexGuard<'_, State>, Failure> {
+        self.state.lock().map_err(|_| Failure::Unavailable)
     }
     #[cfg(test)]
     fn inspect_now(&self) -> Result<InspectedState, Failure> {
-        let state = self.shared()?;
+        let state = self.guard()?;
         self.inspect_state(&state)
     }
     fn inspect_state(&self, state: &State) -> Result<InspectedState, Failure> {
@@ -194,7 +189,7 @@ impl MemoryV4 {
         }
     }
     fn connect_binding(&self, binding: Option<&lifecycle::OpenBinding>) -> Result<(), String> {
-        let state = self.shared().map_err(|_| "memory state unavailable")?;
+        let state = self.guard().map_err(|_| "memory state unavailable")?;
         let inspected = self
             .inspect_state(&state)
             .map_err(|_| "memory current selector invalid")?;
@@ -236,7 +231,7 @@ impl MemoryV4 {
         {
             return Err(lifecycle::Error::Bounds);
         }
-        let state = match self.state.try_write() {
+        let state = match self.state.try_lock() {
             Ok(state) => state,
             Err(std::sync::TryLockError::WouldBlock) => return Err(lifecycle::Error::Busy),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(lifecycle::Error::Unavailable),
@@ -315,7 +310,7 @@ impl MemoryV4 {
     }
     fn read_now(&self, r: &Read) -> Result<ReadResult<Own>, Failure> {
         self.dataset(r.dataset)?;
-        let s = self.shared()?;
+        let s = self.guard()?;
         let observed_at = self.observation(&s)?;
         if r.time.is_some_and(|t| !t.permits(observed_at.unix_seconds)) {
             return Ok(ReadResult::TimeGuardFailed { observed_at });
@@ -341,7 +336,7 @@ impl MemoryV4 {
         {
             return Err(Failure::Refused);
         }
-        let s = self.shared()?;
+        let s = self.guard()?;
         let generation = s.generation(r.namespace.0, &self.owner)?;
         if !r.allow_change && r.generation.is_some_and(|g| g != generation) {
             return Err(Failure::StaleScan);
@@ -754,7 +749,7 @@ impl Backend for MemoryV4 {
                 durability: Durability::Ephemeral,
             },
             started: Instant::now(),
-            state: RwLock::new(State::default()),
+            state: Mutex::new(State::default()),
         })
     }
     fn bootstrap(
@@ -793,7 +788,7 @@ impl Backend for MemoryV4 {
     fn clock(&self, _: &mut Op<'_>, dataset: DatasetId) -> Step<Result<ClockObservation, Failure>> {
         Step::Ready(
             self.dataset(dataset)
-                .and_then(|()| self.shared().and_then(|s| self.observation(&s))),
+                .and_then(|()| self.guard().and_then(|s| self.observation(&s))),
         )
     }
 }

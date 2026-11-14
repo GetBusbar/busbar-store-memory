@@ -17,7 +17,7 @@ fn put(key: &[u8], value: &[u8]) -> Mutation<Own> {
 }
 fn store() -> MemoryV4 {
     let s = MemoryV4::open(b"", &[], None).unwrap();
-    s.state.write().unwrap().now = Some(100);
+    s.state.lock().unwrap().now = Some(100);
     s
 }
 fn candidate(s: &MemoryV4, op: u128, mutations: Vec<Mutation<Own>>) -> Candidate<Own> {
@@ -167,7 +167,7 @@ fn effects_replay_original_observation_and_conflicting_body_and_epochs() {
     let first = s.commit_now(&p).unwrap();
     assert_eq!(first.observed_at.unix_seconds, 100);
     assert_eq!(get(&s, b"k"), Some(b"first".to_vec()));
-    s.state.write().unwrap().now = Some(300);
+    s.state.lock().unwrap().now = Some(300);
     let replay = s.commit_now(&p).unwrap();
     assert_eq!(replay.observed_at, first.observed_at);
     let Decision::Applied(result) = replay.decision else {
@@ -238,7 +238,7 @@ fn predicates_are_prestate_and_time_is_authoritative() {
         s.commit_now(&p).unwrap().decision,
         Decision::Applied(_)
     ));
-    s.state.write().unwrap().now = Some(1000);
+    s.state.lock().unwrap().now = Some(1000);
     assert!(matches!(
         s.commit_now(&p).unwrap().decision,
         Decision::Applied(_)
@@ -343,7 +343,7 @@ fn authority_never_grants_unknown_or_retired_execution_after_gc() {
     ));
     bootstrap(&s);
     s.commit_now(&unknown).unwrap();
-    s.state.write().unwrap().elapsed = Some(Duration::from_secs(90000));
+    s.state.lock().unwrap().elapsed = Some(Duration::from_secs(90000));
     {
         let mut state = s.guard().unwrap();
         s.collect_receipts(&mut state);
