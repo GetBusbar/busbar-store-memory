@@ -8,8 +8,8 @@ use busbar_contract::abi::sdk::store::v4::backend::{Backend, Committed};
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 busbar_contract::own_seal!(Own);
@@ -35,54 +35,25 @@ struct Receipt {
     /// Publication sequence; tells a live receipt from an earlier one under the same key.
     seq: u64,
 }
-/// How long a receipt replays before its retired writer epoch may collect it.
-const RECEIPT_RETENTION: Duration = Duration::from_secs(86400);
-/// The record key a staged effect publishes or removes.
-enum Slot<'a> {
-    /// Borrowed from the candidate: a point delete, or a put to a key that stays present
-    /// until it is applied, so the table keeps its own key.
-    Present(&'a [u8]),
-    /// A copy the table takes ownership of on insert, or a range-deleted key.
-    Owned(Vec<u8>),
+/// A receipt in publication order, until it is a full retention period old.
+#[derive(Clone, Copy)]
+struct Aging {
+    applied: Duration,
+    key: ReceiptKey,
+    seq: u64,
 }
-impl Slot<'_> {
-    fn key(&self) -> &[u8] {
-        match self {
-            Slot::Present(key) => key,
-            Slot::Owned(key) => key,
-        }
-    }
-}
-/// One staged effect: namespace, key, and the value to publish (none removes).
-type Effect<'a> = ([u8; 16], Slot<'a>, Option<Value>);
-/// A scan candidate ordered by its raw key bytes alone; keys within a table are unique.
-struct Row<'a>(&'a Vec<u8>, &'a Value);
-impl PartialEq for Row<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-impl Eq for Row<'_> {}
-impl PartialOrd for Row<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Row<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.cmp(other.0)
-    }
-}
+/// Aged receipts whose execution epoch was not yet fenced: writer -> epoch -> (operation, seq).
+type Parked = HashMap<[u8; 16], HashMap<u64, Vec<([u8; 16], u64)>>>;
 #[derive(Default)]
 struct State {
     records: HashMap<[u8; 16], NamespaceRecords>,
     /// Receipt index by attempt identity: replay and conflict lookups are one probe.
     receipts: HashMap<ReceiptKey, Receipt>,
-    /// Earliest publication among receipts not yet past retention at the last collection
-    /// (or published since); none when no such receipt exists.
-    young_floor: Option<Duration>,
-    /// A control record changed since the last collection, so retirement may have advanced.
-    control_changed: bool,
+    /// Receipts younger than the retention period, oldest first (monotonic publication time).
+    aging: VecDeque<Aging>,
+    /// Old enough to collect but still replayable because their epoch is not retired.
+    parked: Parked,
+    next_seq: u64,
     #[cfg(test)]
     now: Option<u64>,
     #[cfg(test)]
@@ -609,7 +580,26 @@ impl MemoryV4 {
         }
         let result = protected(c.result.expose_own(&self.owner), &self.owner)?;
         let returned = protected(c.result.expose_own(&self.owner), &self.owner)?;
-        // Reserve existing tables for the keys puts insert and prepare new tables
+        let receipt = Receipt {
+            fingerprint: p.fingerprint(),
+            result,
+            observed: observed_at,
+            execution_epoch: c.id.execution_epoch,
+            seq: s.next_seq,
+        };
+        // Writers whose fence this commit replaces; their parked receipts are rechecked.
+        let mut fenced = Vec::new();
+        if touches_control {
+            fenced = reserve(c.mutations.len())?;
+            for ((ns, key), _) in &effects {
+                if *ns == control::NAMESPACE.0 {
+                    if let Some(control::Key::Writer(writer)) = control::Key::decode(key) {
+                        fenced.push(writer);
+                    }
+                }
+            }
+        }
+        // Count puts by namespace; reserve existing tables and prepare new tables
         // without publishing any record, receipt, or new namespace yet.
         let mut new_namespaces = Vec::new();
         let inserting = namespaces
@@ -666,42 +656,90 @@ impl MemoryV4 {
         }
         // Age from publication, after preparation and effects, never from a caller clock.
         let applied = self.elapsed(&s);
-        s.receipts.insert(
-            receipt_key,
-            Receipt {
-                fingerprint: p.fingerprint(),
-                result,
-                observed: observed_at,
-                execution_epoch: c.id.execution_epoch,
-                applied,
-            },
-        );
-        s.young_floor = Some(s.young_floor.map_or(applied, |floor| floor.min(applied)));
-        s.control_changed |= control_changed;
-        self.collect_receipts_at(&mut s, applied);
+        s.aging.push_back(Aging {
+            applied,
+            key: receipt_key,
+            seq: receipt.seq,
+        });
+        s.next_seq = s.next_seq.wrapping_add(1);
+        s.receipts.insert(receipt_key, receipt);
+        for writer in fenced {
+            self.release_parked(&mut s, writer);
+        }
+        self.collect_receipts(&mut s);
         answer(Decision::Applied(returned))
     }
-    #[cfg(test)]
+    /// The writer's durable retired floor, if its fence record is present and valid.
+    fn retired_floor(
+        &self,
+        records: &HashMap<[u8; 16], NamespaceRecords>,
+        writer: [u8; 16],
+    ) -> Option<u64> {
+        let key = control::writer_key(writer);
+        records
+            .get(&control::NAMESPACE.0)
+            .and_then(|rows| rows.get(key.as_slice()))
+            .and_then(|v| control::Writer::decode(v.expose_own(&self.owner)))
+            .map(|w| w.retired_through)
+    }
+    /// Collect receipts that are a full retention period old and whose execution epoch is
+    /// retired; set aside old ones whose epoch is still live. Only the oldest queue entries are
+    /// examined, so a commit pays for what has expired, never for what is retained.
     fn collect_receipts(&self, s: &mut State) {
         let elapsed = self.elapsed(s);
-        self.collect_receipts_at(s, elapsed);
-    }
-    /// Drop receipts older than the retention window whose writer has retired their epoch.
-    /// The pass is skipped when it provably removes nothing: every receipt young at the last
-    /// pass (or published since) is still young, and no control record changed since then,
-    /// so every receipt already found old is still unretired.
-    fn collect_receipts_at(&self, s: &mut State, elapsed: Duration) {
-        let due = s.control_changed
-            || s.young_floor
-                .is_some_and(|floor| elapsed.saturating_sub(floor) >= RECEIPT_RETENTION);
-        if !due {
-            return;
+        let mut popped = false;
+        while let Some(&Aging { applied, key, seq }) = s.aging.front() {
+            #[cfg(test)]
+            {
+                s.receipt_visits += 1;
+            }
+            if elapsed.saturating_sub(applied) < RETENTION {
+                break;
+            }
+            if let Some(epoch) = s
+                .receipts
+                .get(&key)
+                .filter(|r| r.seq == seq)
+                .map(|r| r.execution_epoch)
+            {
+                if self
+                    .retired_floor(&s.records, key.0)
+                    .is_some_and(|floor| epoch <= floor)
+                {
+                    s.receipts.remove(&key);
+                } else if s.park(key, epoch, seq).is_err() {
+                    // Without room to set it aside it stays queued: retained, never lost.
+                    break;
+                }
+            }
+            s.aging.pop_front();
+            popped = true;
         }
-        let records = &s.records;
-        let mut young_floor: Option<Duration> = None;
-        s.receipts.retain(|(writer, _), r| {
-            if elapsed.saturating_sub(r.applied) < RECEIPT_RETENTION {
-                young_floor = Some(young_floor.map_or(r.applied, |floor| floor.min(r.applied)));
+        if popped {
+            s.compact();
+        }
+    }
+    /// Collect a writer's set-aside receipts that its new fence now covers.
+    fn release_parked(&self, s: &mut State, writer: [u8; 16]) {
+        let Some(floor) = self.retired_floor(&s.records, writer) else {
+            return;
+        };
+        let State {
+            receipts,
+            parked,
+            #[cfg(test)]
+            receipt_visits,
+            ..
+        } = s;
+        let Some(epochs) = parked.get_mut(&writer) else {
+            return;
+        };
+        epochs.retain(|epoch, ops| {
+            #[cfg(test)]
+            {
+                *receipt_visits += 1;
+            }
+            if *epoch > floor {
                 return true;
             }
             for &(operation, seq) in ops.iter() {
@@ -716,8 +754,62 @@ impl MemoryV4 {
             }
             false
         });
-        s.young_floor = young_floor;
-        s.control_changed = false;
+        if epochs.is_empty() {
+            parked.remove(&writer);
+        }
+        s.compact();
+    }
+}
+impl State {
+    fn park(&mut self, key: ReceiptKey, epoch: u64, seq: u64) -> Result<(), Failure> {
+        let full = |_| Failure::Overloaded;
+        if !self.parked.contains_key(&key.0) {
+            self.parked.try_reserve(1).map_err(full)?;
+        }
+        let epochs = self.parked.entry(key.0).or_default();
+        if !epochs.contains_key(&epoch) {
+            epochs.try_reserve(1).map_err(full)?;
+        }
+        let ops = epochs.entry(epoch).or_default();
+        ops.try_reserve(1).map_err(full)?;
+        ops.push((key.1, seq));
+        Ok(())
+    }
+    /// Return the slots of collected receipts once occupancy falls to a quarter. Rebuilding is
+    /// fallible and amortized over the removals that made it worthwhile; on failure it waits.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn count_moved(&mut self, _moved: usize) {
+        #[cfg(test)]
+        {
+            self.receipt_visits += _moved as u64;
+        }
+    }
+    fn compact(&mut self) {
+        const FLOOR: usize = 64;
+        if self.receipts.capacity() > FLOOR && self.receipts.len() <= self.receipts.capacity() / 4 {
+            let mut fresh = HashMap::new();
+            if fresh.try_reserve(self.receipts.len()).is_ok() {
+                self.count_moved(self.receipts.len());
+                fresh.extend(self.receipts.drain());
+                self.receipts = fresh;
+            }
+        }
+        if self.aging.capacity() > FLOOR && self.aging.len() <= self.aging.capacity() / 4 {
+            let mut fresh = VecDeque::new();
+            if fresh.try_reserve_exact(self.aging.len()).is_ok() {
+                self.count_moved(self.aging.len());
+                fresh.extend(self.aging.drain(..));
+                self.aging = fresh;
+            }
+        }
+        if self.parked.capacity() > FLOOR && self.parked.len() <= self.parked.capacity() / 4 {
+            let mut fresh = HashMap::new();
+            if fresh.try_reserve(self.parked.len()).is_ok() {
+                self.count_moved(self.parked.len());
+                fresh.extend(self.parked.drain());
+                self.parked = fresh;
+            }
+        }
     }
 }
 fn settings(input: &[u8]) -> Result<usize, String> {
