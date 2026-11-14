@@ -35,6 +35,42 @@ struct Receipt {
     /// Publication sequence; tells a live receipt from an earlier one under the same key.
     seq: u64,
 }
+/// The record key a staged effect publishes or removes.
+enum Slot<'a> {
+    /// Borrowed from the candidate: a point delete, or a put to a key that stays present
+    /// until it is applied, so the table keeps its own key.
+    Present(&'a [u8]),
+    /// A copy the table takes ownership of on insert, or a range-deleted key.
+    Owned(Vec<u8>),
+}
+impl Slot<'_> {
+    fn key(&self) -> &[u8] {
+        match self {
+            Slot::Present(key) => key,
+            Slot::Owned(key) => key,
+        }
+    }
+}
+/// One staged effect: namespace, key, and the value to publish (none removes).
+type Effect<'a> = ([u8; 16], Slot<'a>, Option<Value>);
+/// A scan candidate ordered by its raw key bytes alone; keys within a table are unique.
+struct Row<'a>(&'a Vec<u8>, &'a Value);
+impl PartialEq for Row<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Row<'_> {}
+impl PartialOrd for Row<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Row<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(other.0)
+    }
+}
 /// A receipt in publication order, until it is a full retention period old.
 #[derive(Clone, Copy)]
 struct Aging {
@@ -72,6 +108,13 @@ pub(crate) struct MemoryV4 {
 }
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
     let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Failure::Overloaded)?;
+    Ok(v)
+}
+/// Per-commit staging that stays on the stack for the common small candidate.
+type Staged<T> = smallvec::SmallVec<[T; 4]>;
+fn staged<T>(n: usize) -> Result<Staged<T>, Failure> {
+    let mut v = Staged::new();
     v.try_reserve_exact(n).map_err(|_| Failure::Overloaded)?;
     Ok(v)
 }
@@ -328,19 +371,33 @@ impl MemoryV4 {
             return Err(Failure::StaleScan);
         }
         let records = s.records.get(&r.namespace.0);
-        let mut matches = reserve(records.map_or(0, HashMap::len))?;
+        // Only the smallest `max_items + 1` matching keys can reach the page or decide `more`,
+        // so keep exactly those in a bounded max-heap instead of sorting every match.
+        let keep = records
+            .map_or(0, HashMap::len)
+            .min(r.max_items.saturating_add(1));
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.try_reserve_exact(keep)
+            .map_err(|_| Failure::Overloaded)?;
         if let Some(records) = records {
             for (key, value) in records {
                 if key.starts_with(&r.prefix) && r.after.as_ref().is_none_or(|a| key > a) {
-                    matches.push((key, value));
+                    if heap.len() < keep {
+                        heap.push(Row(key, value));
+                    } else if let Some(mut largest) = heap.peek_mut() {
+                        if key < largest.0 {
+                            *largest = Row(key, value);
+                        }
+                    }
                 }
             }
         }
-        matches.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        // Ascending, in the heap's own buffer.
+        let matches = heap.into_sorted_vec();
         let mut rows = reserve(matches.len().min(r.max_items))?;
         let mut used = 0usize;
         let mut more = false;
-        for (k, v) in matches {
+        for Row(k, v) in matches {
             let size = k
                 .len()
                 .checked_add(v.expose_own(&self.owner).len())
@@ -469,22 +526,37 @@ impl MemoryV4 {
             }
         }
         // Everything that can allocate/fail is staged before the first effect.
-        let mut effects = reserve(c.mutations.len())?;
-        let mut namespaces = reserve(c.mutations.len())?;
+        // A put to a key already present needs no key copy when nothing in this candidate can
+        // remove a key before it is applied; a point delete needs no key copy at all.
+        let removes = c
+            .mutations
+            .iter()
+            .any(|m| !matches!(m, Mutation::Put { .. }));
+        // Each mutated namespace with the number of new keys its puts may insert.
+        let mut namespaces: Staged<([u8; 16], usize)> = staged(c.mutations.len())?;
+        // Declared after `namespaces`: generation effects borrow its keys.
+        let mut effects: Staged<Effect<'_>> = staged(c.mutations.len())?;
         for m in &c.mutations {
             let ns = match m {
                 Mutation::Put { address, value } => {
+                    let slot = if !removes && s.get(address.namespace, &address.key).is_some() {
+                        Slot::Present(&address.key)
+                    } else {
+                        Slot::Owned(bytes(&address.key)?)
+                    };
+                    let inserts = usize::from(matches!(slot, Slot::Owned(_)));
                     effects.try_reserve(1).map_err(|_| Failure::Overloaded)?;
                     effects.push((
-                        (address.namespace, bytes(&address.key)?),
+                        address.namespace,
+                        slot,
                         Some(protected(value.expose_own(&self.owner), &self.owner)?),
                     ));
-                    address.namespace
+                    (address.namespace, inserts)
                 }
                 Mutation::Delete(a) => {
                     effects.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-                    effects.push(((a.namespace, bytes(&a.key)?), None));
-                    a.namespace
+                    effects.push((a.namespace, Slot::Present(&a.key), None));
+                    (a.namespace, 0)
                 }
                 Mutation::DeleteRange {
                     namespace,
@@ -495,27 +567,40 @@ impl MemoryV4 {
                         for key in records.keys() {
                             if key.starts_with(prefix) && key.len() as u64 == *exact_key_length {
                                 effects.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-                                effects.push(((namespace.0, bytes(key)?), None));
+                                effects.push((namespace.0, Slot::Owned(bytes(key)?), None));
                             }
                         }
                     }
-                    namespace.0
+                    (namespace.0, 0)
                 }
             };
             namespaces.push(ns);
         }
-        namespaces.sort_unstable();
-        namespaces.dedup();
+        namespaces.sort_unstable_by_key(|(ns, _)| *ns);
+        namespaces.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1 += later.1;
+            }
+            same
+        });
         effects
             .try_reserve(namespaces.len())
             .map_err(|_| Failure::Overloaded)?;
-        for ns in namespaces {
-            let next = s
-                .generation(ns, &self.owner)?
-                .checked_add(1)
-                .ok_or(Failure::Refused)?;
+        let mut generation_inserts = 0;
+        for (ns, _) in &namespaces {
+            let current = s.generation(*ns, &self.owner)?;
+            let next = current.checked_add(1).ok_or(Failure::Refused)?;
+            // A present generation record is nonzero; zero means the record is absent.
+            let slot = if current == 0 {
+                generation_inserts += 1;
+                Slot::Owned(bytes(ns)?)
+            } else {
+                Slot::Present(ns)
+            };
             effects.push((
-                (control::GENERATION_NAMESPACE.0, bytes(&ns)?),
+                control::GENERATION_NAMESPACE.0,
+                slot,
                 Some(protected(&next.to_le_bytes(), &self.owner)?),
             ));
         }
@@ -532,28 +617,23 @@ impl MemoryV4 {
         let mut fenced = Vec::new();
         if touches_control {
             fenced = reserve(c.mutations.len())?;
-            for ((ns, key), _) in &effects {
+            for (ns, slot, _) in &effects {
                 if *ns == control::NAMESPACE.0 {
-                    if let Some(control::Key::Writer(writer)) = control::Key::decode(key) {
+                    if let Some(control::Key::Writer(writer)) = control::Key::decode(slot.key()) {
                         fenced.push(writer);
                     }
                 }
             }
         }
-        // Count puts by namespace; reserve existing tables and prepare new tables
+        // Reserve existing tables for the keys puts insert and prepare new tables
         // without publishing any record, receipt, or new namespace yet.
-        let mut put_namespaces = reserve(effects.len())?;
-        for ((ns, _), value) in &effects {
-            if value.is_some() {
-                put_namespaces.push(*ns);
-            }
-        }
-        put_namespaces.sort_unstable();
-        let mut new_namespaces = reserve(put_namespaces.len())?;
-        let mut offset = 0;
-        while offset < put_namespaces.len() {
-            let ns = put_namespaces[offset];
-            let count = put_namespaces[offset..].partition_point(|n| *n == ns);
+        let mut new_namespaces = Vec::new();
+        let inserting = namespaces
+            .iter()
+            .copied()
+            .chain([(control::GENERATION_NAMESPACE.0, generation_inserts)])
+            .filter(|(_, count)| *count > 0);
+        for (ns, count) in inserting {
             if let Some(records) = s.records.get_mut(&ns) {
                 records
                     .try_reserve(count)
@@ -563,9 +643,11 @@ impl MemoryV4 {
                 records
                     .try_reserve(count)
                     .map_err(|_| Failure::Overloaded)?;
+                new_namespaces
+                    .try_reserve(1)
+                    .map_err(|_| Failure::Overloaded)?;
                 new_namespaces.push((ns, records));
             }
-            offset += count;
         }
         s.records
             .try_reserve(new_namespaces.len())
@@ -576,14 +658,25 @@ impl MemoryV4 {
         for (ns, records) in new_namespaces {
             s.records.insert(ns, records);
         }
-        for ((ns, key), value) in effects {
-            if let Some(value) = value {
-                s.records
-                    .get_mut(&ns)
-                    .expect("reserved mutation namespace")
-                    .insert(key, value);
-            } else if let Some(records) = s.records.get_mut(&ns) {
-                records.remove(&key);
+        for (ns, slot, value) in effects {
+            match (slot, value) {
+                (Slot::Owned(key), Some(value)) => {
+                    s.records
+                        .get_mut(&ns)
+                        .expect("reserved mutation namespace")
+                        .insert(key, value);
+                }
+                (Slot::Present(key), Some(value)) => {
+                    *s.records
+                        .get_mut(&ns)
+                        .and_then(|records| records.get_mut(key))
+                        .expect("present key with no removal in this candidate") = value;
+                }
+                (slot, None) => {
+                    if let Some(records) = s.records.get_mut(&ns) {
+                        records.remove(slot.key());
+                    }
+                }
             }
         }
         // Age from publication, after preparation and effects, never from a caller clock.
