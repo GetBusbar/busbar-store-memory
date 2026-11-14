@@ -9,7 +9,7 @@ use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 busbar_contract::own_seal!(Own);
@@ -32,10 +32,53 @@ struct Receipt {
     execution_epoch: u64,
     applied: Duration,
 }
+/// How long a receipt replays before its retired writer epoch may collect it.
+const RECEIPT_RETENTION: Duration = Duration::from_secs(86400);
+/// The record key a staged effect publishes or removes.
+enum Slot<'a> {
+    /// Borrowed from the candidate: a point delete, or a put to a key that stays present
+    /// until it is applied, so the table keeps its own key.
+    Present(&'a [u8]),
+    /// A copy the table takes ownership of on insert, or a range-deleted key.
+    Owned(Vec<u8>),
+}
+impl Slot<'_> {
+    fn key(&self) -> &[u8] {
+        match self {
+            Slot::Present(key) => key,
+            Slot::Owned(key) => key,
+        }
+    }
+}
+/// One staged effect: namespace, key, and the value to publish (none removes).
+type Effect<'a> = ([u8; 16], Slot<'a>, Option<Value>);
+/// A scan candidate ordered by its raw key bytes alone; keys within a table are unique.
+struct Row<'a>(&'a Vec<u8>, &'a Value);
+impl PartialEq for Row<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for Row<'_> {}
+impl PartialOrd for Row<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Row<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(other.0)
+    }
+}
 #[derive(Default)]
 struct State {
     records: HashMap<[u8; 16], NamespaceRecords>,
     receipts: HashMap<ReceiptKey, Receipt>,
+    /// Earliest publication among receipts not yet past retention at the last collection
+    /// (or published since); none when no such receipt exists.
+    young_floor: Option<Duration>,
+    /// A control record changed since the last collection, so retirement may have advanced.
+    control_changed: bool,
     #[cfg(test)]
     now: Option<u64>,
     #[cfg(test)]
@@ -47,7 +90,7 @@ pub(crate) struct MemoryV4 {
     info: BackendInfo,
     budget: usize,
     started: Instant,
-    state: Mutex<State>,
+    state: RwLock<State>,
 }
 #[cfg(test)]
 thread_local! {
@@ -56,6 +99,13 @@ thread_local! {
 }
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
     let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Failure::Overloaded)?;
+    Ok(v)
+}
+/// Per-commit staging that stays on the stack for the common small candidate.
+type Staged<T> = smallvec::SmallVec<[T; 4]>;
+fn staged<T>(n: usize) -> Result<Staged<T>, Failure> {
+    let mut v = Staged::new();
     v.try_reserve_exact(n).map_err(|_| Failure::Overloaded)?;
     Ok(v)
 }
@@ -105,12 +155,17 @@ enum InspectedState {
 }
 
 impl MemoryV4 {
-    fn guard(&self) -> Result<std::sync::MutexGuard<'_, State>, Failure> {
-        self.state.lock().map_err(|_| Failure::Unavailable)
+    /// Exclusive access: every commit, and anything that must exclude all readers.
+    fn guard(&self) -> Result<std::sync::RwLockWriteGuard<'_, State>, Failure> {
+        self.state.write().map_err(|_| Failure::Unavailable)
+    }
+    /// Shared access for read-only primitives; commits still exclude every reader.
+    fn shared(&self) -> Result<std::sync::RwLockReadGuard<'_, State>, Failure> {
+        self.state.read().map_err(|_| Failure::Unavailable)
     }
     #[cfg(test)]
     fn inspect_now(&self) -> Result<InspectedState, Failure> {
-        let state = self.guard()?;
+        let state = self.shared()?;
         self.inspect_state(&state)
     }
     fn inspect_state(&self, state: &State) -> Result<InspectedState, Failure> {
@@ -144,7 +199,7 @@ impl MemoryV4 {
         }
     }
     fn connect_binding(&self, binding: Option<&lifecycle::OpenBinding>) -> Result<(), String> {
-        let state = self.guard().map_err(|_| "memory state unavailable")?;
+        let state = self.shared().map_err(|_| "memory state unavailable")?;
         let inspected = self
             .inspect_state(&state)
             .map_err(|_| "memory current selector invalid")?;
@@ -186,7 +241,7 @@ impl MemoryV4 {
         {
             return Err(lifecycle::Error::Bounds);
         }
-        let state = match self.state.try_lock() {
+        let state = match self.state.try_write() {
             Ok(state) => state,
             Err(std::sync::TryLockError::WouldBlock) => return Err(lifecycle::Error::Busy),
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(lifecycle::Error::Unavailable),
@@ -265,7 +320,7 @@ impl MemoryV4 {
     }
     fn read_now(&self, r: &Read) -> Result<ReadResult<Own>, Failure> {
         self.dataset(r.dataset)?;
-        let s = self.guard()?;
+        let s = self.shared()?;
         let observed_at = self.observation(&s)?;
         if r.time.is_some_and(|t| !t.permits(observed_at.unix_seconds)) {
             return Ok(ReadResult::TimeGuardFailed { observed_at });
@@ -291,27 +346,41 @@ impl MemoryV4 {
         {
             return Err(Failure::Refused);
         }
-        let s = self.guard()?;
+        let s = self.shared()?;
         let generation = s.generation(r.namespace.0, &self.owner)?;
         if !r.allow_change && r.generation.is_some_and(|g| g != generation) {
             return Err(Failure::StaleScan);
         }
         let records = s.records.get(&r.namespace.0);
-        let mut matches = reserve(records.map_or(0, HashMap::len))?;
+        // Only the smallest `max_items + 1` matching keys can reach the page or decide `more`,
+        // so keep exactly those in a bounded max-heap instead of sorting every match.
+        let keep = records
+            .map_or(0, HashMap::len)
+            .min(r.max_items.saturating_add(1));
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.try_reserve_exact(keep)
+            .map_err(|_| Failure::Overloaded)?;
         if let Some(records) = records {
             for (key, value) in records {
                 if key.starts_with(&r.prefix) && r.after.as_ref().is_none_or(|a| key > a) {
-                    matches.push((key, value));
+                    if heap.len() < keep {
+                        heap.push(Row(key, value));
+                    } else if let Some(mut largest) = heap.peek_mut() {
+                        if key < largest.0 {
+                            *largest = Row(key, value);
+                        }
+                    }
                 }
             }
         }
-        matches.sort_unstable_by(|a, b| a.0.cmp(b.0));
         #[cfg(test)]
-        SCAN_HELD.with(|held| held.set(matches.capacity()));
+        SCAN_HELD.with(|held| held.set(heap.capacity()));
+        // Ascending, in the heap's own buffer.
+        let matches = heap.into_sorted_vec();
         let mut rows = reserve(matches.len().min(r.max_items))?;
         let mut used = 0usize;
         let mut more = false;
-        for (k, v) in matches {
+        for Row(k, v) in matches {
             let size = k
                 .len()
                 .checked_add(v.expose_own(&self.owner).len())
@@ -438,22 +507,37 @@ impl MemoryV4 {
             }
         }
         // Everything that can allocate/fail is staged before the first effect.
-        let mut effects = reserve(c.mutations.len())?;
-        let mut namespaces = reserve(c.mutations.len())?;
+        // A put to a key already present needs no key copy when nothing in this candidate can
+        // remove a key before it is applied; a point delete needs no key copy at all.
+        let removes = c
+            .mutations
+            .iter()
+            .any(|m| !matches!(m, Mutation::Put { .. }));
+        // Each mutated namespace with the number of new keys its puts may insert.
+        let mut namespaces: Staged<([u8; 16], usize)> = staged(c.mutations.len())?;
+        // Declared after `namespaces`: generation effects borrow its keys.
+        let mut effects: Staged<Effect<'_>> = staged(c.mutations.len())?;
         for m in &c.mutations {
             let ns = match m {
                 Mutation::Put { address, value } => {
+                    let slot = if !removes && s.get(address.namespace, &address.key).is_some() {
+                        Slot::Present(&address.key)
+                    } else {
+                        Slot::Owned(bytes(&address.key)?)
+                    };
+                    let inserts = usize::from(matches!(slot, Slot::Owned(_)));
                     effects.try_reserve(1).map_err(|_| Failure::Overloaded)?;
                     effects.push((
-                        (address.namespace, bytes(&address.key)?),
+                        address.namespace,
+                        slot,
                         Some(protected(value.expose_own(&self.owner), &self.owner)?),
                     ));
-                    address.namespace
+                    (address.namespace, inserts)
                 }
                 Mutation::Delete(a) => {
                     effects.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-                    effects.push(((a.namespace, bytes(&a.key)?), None));
-                    a.namespace
+                    effects.push((a.namespace, Slot::Present(&a.key), None));
+                    (a.namespace, 0)
                 }
                 Mutation::DeleteRange {
                     namespace,
@@ -464,53 +548,54 @@ impl MemoryV4 {
                         for key in records.keys() {
                             if key.starts_with(prefix) && key.len() as u64 == *exact_key_length {
                                 effects.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-                                effects.push(((namespace.0, bytes(key)?), None));
+                                effects.push((namespace.0, Slot::Owned(bytes(key)?), None));
                             }
                         }
                     }
-                    namespace.0
+                    (namespace.0, 0)
                 }
             };
             namespaces.push(ns);
         }
-        namespaces.sort_unstable();
-        namespaces.dedup();
+        namespaces.sort_unstable_by_key(|(ns, _)| *ns);
+        namespaces.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1 += later.1;
+            }
+            same
+        });
         effects
             .try_reserve(namespaces.len())
             .map_err(|_| Failure::Overloaded)?;
-        for ns in namespaces {
-            let next = s
-                .generation(ns, &self.owner)?
-                .checked_add(1)
-                .ok_or(Failure::Refused)?;
+        let mut generation_inserts = 0;
+        for (ns, _) in &namespaces {
+            let current = s.generation(*ns, &self.owner)?;
+            let next = current.checked_add(1).ok_or(Failure::Refused)?;
+            // A present generation record is nonzero; zero means the record is absent.
+            let slot = if current == 0 {
+                generation_inserts += 1;
+                Slot::Owned(bytes(ns)?)
+            } else {
+                Slot::Present(ns)
+            };
             effects.push((
-                (control::GENERATION_NAMESPACE.0, bytes(&ns)?),
+                control::GENERATION_NAMESPACE.0,
+                slot,
                 Some(protected(&next.to_le_bytes(), &self.owner)?),
             ));
         }
         let result = protected(c.result.expose_own(&self.owner), &self.owner)?;
         let returned = protected(c.result.expose_own(&self.owner), &self.owner)?;
-        let mut receipt = Receipt {
-            fingerprint: p.fingerprint(),
-            result,
-            observed: observed_at,
-            execution_epoch: c.id.execution_epoch,
-            applied: self.elapsed(&s),
-        };
-        // Count puts by namespace; reserve existing tables and prepare new tables
+        // Reserve existing tables for the keys puts insert and prepare new tables
         // without publishing any record, receipt, or new namespace yet.
-        let mut put_namespaces = reserve(effects.len())?;
-        for ((ns, _), value) in &effects {
-            if value.is_some() {
-                put_namespaces.push(*ns);
-            }
-        }
-        put_namespaces.sort_unstable();
-        let mut new_namespaces = reserve(put_namespaces.len())?;
-        let mut offset = 0;
-        while offset < put_namespaces.len() {
-            let ns = put_namespaces[offset];
-            let count = put_namespaces[offset..].partition_point(|n| *n == ns);
+        let mut new_namespaces = Vec::new();
+        let inserting = namespaces
+            .iter()
+            .copied()
+            .chain([(control::GENERATION_NAMESPACE.0, generation_inserts)])
+            .filter(|(_, count)| *count > 0);
+        for (ns, count) in inserting {
             if let Some(records) = s.records.get_mut(&ns) {
                 records
                     .try_reserve(count)
@@ -520,9 +605,11 @@ impl MemoryV4 {
                 records
                     .try_reserve(count)
                     .map_err(|_| Failure::Overloaded)?;
+                new_namespaces
+                    .try_reserve(1)
+                    .map_err(|_| Failure::Overloaded)?;
                 new_namespaces.push((ns, records));
             }
-            offset += count;
         }
         s.records
             .try_reserve(new_namespaces.len())
@@ -532,27 +619,66 @@ impl MemoryV4 {
         for (ns, records) in new_namespaces {
             s.records.insert(ns, records);
         }
-        for ((ns, key), value) in effects {
-            if let Some(value) = value {
-                s.records
-                    .get_mut(&ns)
-                    .expect("reserved mutation namespace")
-                    .insert(key, value);
-            } else if let Some(records) = s.records.get_mut(&ns) {
-                records.remove(&key);
+        let control_changed = namespaces.iter().any(|(ns, _)| *ns == control::NAMESPACE.0);
+        for (ns, slot, value) in effects {
+            match (slot, value) {
+                (Slot::Owned(key), Some(value)) => {
+                    s.records
+                        .get_mut(&ns)
+                        .expect("reserved mutation namespace")
+                        .insert(key, value);
+                }
+                (Slot::Present(key), Some(value)) => {
+                    *s.records
+                        .get_mut(&ns)
+                        .and_then(|records| records.get_mut(key))
+                        .expect("present key with no removal in this candidate") = value;
+                }
+                (slot, None) => {
+                    if let Some(records) = s.records.get_mut(&ns) {
+                        records.remove(slot.key());
+                    }
+                }
             }
         }
         // Age from publication, after preparation and effects, never from a caller clock.
-        receipt.applied = self.elapsed(&s);
-        s.receipts.insert(receipt_key, receipt);
-        self.collect_receipts(&mut s);
+        let applied = self.elapsed(&s);
+        s.receipts.insert(
+            receipt_key,
+            Receipt {
+                fingerprint: p.fingerprint(),
+                result,
+                observed: observed_at,
+                execution_epoch: c.id.execution_epoch,
+                applied,
+            },
+        );
+        s.young_floor = Some(s.young_floor.map_or(applied, |floor| floor.min(applied)));
+        s.control_changed |= control_changed;
+        self.collect_receipts_at(&mut s, applied);
         answer(Decision::Applied(returned))
     }
+    #[cfg(test)]
     fn collect_receipts(&self, s: &mut State) {
         let elapsed = self.elapsed(s);
+        self.collect_receipts_at(s, elapsed);
+    }
+    /// Drop receipts older than the retention window whose writer has retired their epoch.
+    /// The pass is skipped when it provably removes nothing: every receipt young at the last
+    /// pass (or published since) is still young, and no control record changed since then,
+    /// so every receipt already found old is still unretired.
+    fn collect_receipts_at(&self, s: &mut State, elapsed: Duration) {
+        let due = s.control_changed
+            || s.young_floor
+                .is_some_and(|floor| elapsed.saturating_sub(floor) >= RECEIPT_RETENTION);
+        if !due {
+            return;
+        }
         let records = &s.records;
+        let mut young_floor: Option<Duration> = None;
         s.receipts.retain(|(writer, _), r| {
-            if elapsed.saturating_sub(r.applied) < Duration::from_secs(86400) {
+            if elapsed.saturating_sub(r.applied) < RECEIPT_RETENTION {
+                young_floor = Some(young_floor.map_or(r.applied, |floor| floor.min(r.applied)));
                 return true;
             }
             let key = control::writer_key(*writer);
@@ -563,6 +689,8 @@ impl MemoryV4 {
                 .is_some_and(|w| r.execution_epoch <= w.retired_through);
             !retired
         });
+        s.young_floor = young_floor;
+        s.control_changed = false;
     }
 }
 fn settings(input: &[u8]) -> Result<usize, String> {
@@ -633,7 +761,7 @@ impl Backend for MemoryV4 {
                 durability: Durability::Ephemeral,
             },
             started: Instant::now(),
-            state: Mutex::new(State::default()),
+            state: RwLock::new(State::default()),
         })
     }
     fn bootstrap(
@@ -672,7 +800,7 @@ impl Backend for MemoryV4 {
     fn clock(&self, _: &mut Op<'_>, dataset: DatasetId) -> Step<Result<ClockObservation, Failure>> {
         Step::Ready(
             self.dataset(dataset)
-                .and_then(|()| self.guard().and_then(|s| self.observation(&s))),
+                .and_then(|()| self.shared().and_then(|s| self.observation(&s))),
         )
     }
 }
