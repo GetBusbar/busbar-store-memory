@@ -336,7 +336,7 @@ impl MemoryV4 {
                 }
             }
         }
-        matches.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        matches.sort_by(|a, b| a.0.cmp(b.0));
         let mut rows = reserve(matches.len().min(r.max_items))?;
         let mut used = 0usize;
         let mut more = false;
@@ -504,7 +504,7 @@ impl MemoryV4 {
             };
             namespaces.push(ns);
         }
-        namespaces.sort_unstable();
+        namespaces.sort();
         namespaces.dedup();
         effects
             .try_reserve(namespaces.len())
@@ -548,7 +548,7 @@ impl MemoryV4 {
                 put_namespaces.push(*ns);
             }
         }
-        put_namespaces.sort_unstable();
+        put_namespaces.sort();
         let mut new_namespaces = reserve(put_namespaces.len())?;
         let mut offset = 0;
         while offset < put_namespaces.len() {
