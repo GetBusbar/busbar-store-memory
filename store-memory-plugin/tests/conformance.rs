@@ -95,7 +95,7 @@ pub async fn bootstrap(store: &dyn PersistenceBackend) {
     candidate.result = Secret::new(Vec::new());
     assert!(matches!(
         store
-            .commit(PreparedCandidate::new(candidate).unwrap())
+            .commit_for_test(PreparedCandidate::new(candidate).unwrap())
             .await
             .unwrap(),
         Decision::Applied(_)
@@ -138,13 +138,13 @@ fn linked_and_dropped_primitives_preserve_replay_empty_values_ranges_and_cursor_
             let fingerprint = candidate.fingerprint();
             for original in [candidate.clone(), candidate.clone()] {
                 assert!(
-                    matches!(store.commit(original).await.unwrap(),Decision::Applied(result) if result==Secret::new(b"applied".to_vec()))
+                    matches!(store.commit_for_test(original).await.unwrap(),Decision::Applied(result) if result==Secret::new(b"applied".to_vec()))
                 );
             }
             assert_eq!(candidate.fingerprint(), fingerprint);
             let changed = prepared(info, 2, vec![], vec![Mutation::Delete(address(b"b"))]);
             assert!(matches!(
-                store.commit(changed).await.unwrap(),
+                store.commit_for_test(changed).await.unwrap(),
                 Decision::OpIdConflict
             ));
             let ReadResult::Values {
@@ -209,7 +209,7 @@ fn linked_and_dropped_primitives_preserve_replay_empty_values_ranges_and_cursor_
                 }],
             );
             assert!(matches!(
-                store.commit(range).await.unwrap(),
+                store.commit_for_test(range).await.unwrap(),
                 Decision::Applied(_)
             ));
             assert_eq!(
@@ -274,4 +274,25 @@ fn linked_and_dropped_preopen_inspection_adopts_the_retained_empty_session() {
             bootstrap(backend.as_ref()).await;
         }
     });
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }
