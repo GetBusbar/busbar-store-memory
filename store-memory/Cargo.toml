@@ -28,6 +28,9 @@ getrandom = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
+# The shared SDK store conformance cases (STORE-TRANSACTIONS §8) mint test-only slotted keys.
+busbar-contract = { workspace = true, features = ["test-seal"] }
+futures = { workspace = true }
 
 # Owner test sources consumed only by the assembly test harness.
 [package.metadata.busbar.test-sources]

@@ -99,7 +99,9 @@ fn initialization(s: &MemoryV4) -> Candidate<Own> {
 }
 fn bootstrap(s: &MemoryV4) {
     assert!(matches!(
-        s.commit_now(&prepared(initialization(s))).unwrap().decision,
+        s.commit_test(&prepared(initialization(s)))
+            .unwrap()
+            .decision,
         Decision::Applied(_)
     ));
 }
@@ -155,7 +157,7 @@ fn replace_writer(s: &MemoryV4, op: u128, next: control::Writer) {
         expected: ExpectedValue::Exact(Secret::held(prior)),
     });
     assert!(matches!(
-        s.commit_now(&prepared(c)).unwrap().decision,
+        s.commit_test(&prepared(c)).unwrap().decision,
         Decision::Applied(_)
     ));
 }
@@ -164,11 +166,11 @@ fn effects_replay_original_observation_and_conflicting_body_and_epochs() {
     let s = store();
     bootstrap(&s);
     let p = prepared(candidate(&s, 2, vec![put(b"k", b"first")]));
-    let first = s.commit_now(&p).unwrap();
+    let first = s.commit_test(&p).unwrap();
     assert_eq!(first.observed_at.unix_seconds, 100);
     assert_eq!(get(&s, b"k"), Some(b"first".to_vec()));
     s.state.lock().unwrap().now = Some(300);
-    let replay = s.commit_now(&p).unwrap();
+    let replay = s.commit_test(&p).unwrap();
     assert_eq!(replay.observed_at, first.observed_at);
     let Decision::Applied(result) = replay.decision else {
         panic!()
@@ -176,13 +178,13 @@ fn effects_replay_original_observation_and_conflicting_body_and_epochs() {
     assert_eq!(result.expose_own(&s.owner), b"result");
     let conflict = prepared(candidate(&s, 2, vec![put(b"k", b"changed")]));
     assert!(matches!(
-        s.commit_now(&conflict).unwrap().decision,
+        s.commit_test(&conflict).unwrap().decision,
         Decision::OpIdConflict
     ));
     let mut c = candidate(&s, 2, vec![put(b"k", b"first")]);
     c.id.execution_epoch = 2;
     assert!(matches!(
-        s.commit_now(&prepared(c)).unwrap().decision,
+        s.commit_test(&prepared(c)).unwrap().decision,
         Decision::OpIdConflict
     ));
     assert_eq!(get(&s, b"k"), Some(b"first".to_vec()));
@@ -197,7 +199,7 @@ fn predicates_are_prestate_and_time_is_authoritative() {
         expected: ExpectedValue::Exact(Secret::held(b"value".to_vec())),
     });
     assert!(matches!(
-        s.commit_now(&prepared(c)).unwrap().decision,
+        s.commit_test(&prepared(c)).unwrap().decision,
         Decision::ConditionConflict
     ));
     assert_eq!(get(&s, b"b"), None);
@@ -207,7 +209,7 @@ fn predicates_are_prestate_and_time_is_authoritative() {
         before: Some(100),
     });
     assert!(matches!(
-        s.commit_now(&prepared(c)).unwrap().decision,
+        s.commit_test(&prepared(c)).unwrap().decision,
         Decision::TimeGuardFailed {
             observed_at: ClockObservation {
                 unix_seconds: 100,
@@ -235,12 +237,12 @@ fn predicates_are_prestate_and_time_is_authoritative() {
     });
     let p = prepared(c);
     assert!(matches!(
-        s.commit_now(&p).unwrap().decision,
+        s.commit_test(&p).unwrap().decision,
         Decision::Applied(_)
     ));
     s.state.lock().unwrap().now = Some(1000);
     assert!(matches!(
-        s.commit_now(&p).unwrap().decision,
+        s.commit_test(&p).unwrap().decision,
         Decision::Applied(_)
     ));
 }
@@ -248,7 +250,7 @@ fn predicates_are_prestate_and_time_is_authoritative() {
 fn scan_orders_raw_bytes_with_exclusive_cursor_and_generation() {
     let s = store();
     bootstrap(&s);
-    s.commit_now(&prepared(candidate(
+    s.commit_test(&prepared(candidate(
         &s,
         2,
         vec![
@@ -276,7 +278,7 @@ fn scan_orders_raw_bytes_with_exclusive_cursor_and_generation() {
     let p = s.scan_now(&r).unwrap();
     assert_eq!(p.rows[0].0.key, vec![0, 255]);
     assert!(p.next.is_none());
-    s.commit_now(&prepared(candidate(&s, 3, vec![put(&[0, 2], b"d")])))
+    s.commit_test(&prepared(candidate(&s, 3, vec![put(&[0, 2], b"d")])))
         .unwrap();
     assert!(matches!(s.scan_now(&r), Err(Failure::StaleScan)));
     r.allow_change = true;
@@ -303,7 +305,7 @@ fn atomic_ranges_select_exact_length_without_hidden_caps() {
     mutations.push(put(&[0], b"short"));
     mutations.push(put(&[0, 1, 2], b"long"));
     assert!(matches!(
-        s.commit_now(&prepared(candidate(&s, 2, mutations)))
+        s.commit_test(&prepared(candidate(&s, 2, mutations)))
             .unwrap()
             .decision,
         Decision::Applied(_)
@@ -322,7 +324,7 @@ fn atomic_ranges_select_exact_length_without_hidden_caps() {
         ],
     );
     assert!(matches!(
-        s.commit_now(&prepared(c)).unwrap().decision,
+        s.commit_test(&prepared(c)).unwrap().decision,
         Decision::Applied(_)
     ));
     for n in 0..150u16 {
@@ -334,21 +336,19 @@ fn atomic_ranges_select_exact_length_without_hidden_caps() {
     assert_eq!(s.scan_now(&scan(&s)).unwrap().generation, 2);
 }
 #[test]
-fn authority_never_grants_unknown_or_retired_execution_after_gc() {
+fn authority_never_grants_unknown_or_retired_execution_and_rows_replay() {
     let s = store();
     let unknown = prepared(candidate(&s, 2, vec![put(b"k", b"v")]));
     assert!(matches!(
-        s.commit_now(&unknown).unwrap().decision,
-        Decision::ExpiredUnknown
+        s.commit_test(&unknown).unwrap().decision,
+        Decision::Fenced
     ));
     bootstrap(&s);
-    s.commit_now(&unknown).unwrap();
-    s.state.lock().unwrap().elapsed = Some(Duration::from_secs(90000));
-    {
-        let mut state = s.guard().unwrap();
-        s.collect_receipts(&mut state);
-        assert!(state.receipts.contains_key(&(WRITER, 2u128.to_le_bytes())));
-    }
+    // The FENCED send wrote nothing, so the same (slot, seq) now applies once.
+    assert!(matches!(
+        s.commit_test(&unknown).unwrap().decision,
+        Decision::Applied(_)
+    ));
     replace_writer(
         &s,
         3,
@@ -360,8 +360,8 @@ fn authority_never_grants_unknown_or_retired_execution_after_gc() {
     let mut future = candidate(&s, 4, vec![put(b"k", b"future")]);
     future.id.execution_epoch = 3;
     assert!(matches!(
-        s.commit_now(&prepared(future)).unwrap().decision,
-        Decision::ExpiredUnknown
+        s.commit_test(&prepared(future)).unwrap().decision,
+        Decision::Fenced
     ));
     replace_writer(
         &s,
@@ -371,20 +371,16 @@ fn authority_never_grants_unknown_or_retired_execution_after_gc() {
             admitted_through: 2,
         },
     );
-    assert!(!s
-        .guard()
-        .unwrap()
-        .receipts
-        .contains_key(&(WRITER, 2u128.to_le_bytes())));
+    // A partial epoch roll keeps the row: the slot row precedes fences and replays.
     assert!(matches!(
-        s.commit_now(&unknown).unwrap().decision,
-        Decision::ExpiredUnknown
+        s.commit_test(&unknown).unwrap().decision,
+        Decision::Applied(_)
     ));
     assert_eq!(get(&s, b"k"), Some(b"v".to_vec()));
     let mut epoch2 = candidate(&s, 6, vec![put(b"k", b"new")]);
     epoch2.id.execution_epoch = 2;
     assert!(matches!(
-        s.commit_now(&prepared(epoch2)).unwrap().decision,
+        s.commit_test(&prepared(epoch2)).unwrap().decision,
         Decision::Applied(_)
     ));
 }
@@ -397,7 +393,7 @@ fn control_generation_and_overflow_are_refused_before_any_effect() {
         namespace: control::NAMESPACE.0,
         key: control::DATASET_KEY.to_vec(),
     }));
-    assert!(matches!(s.commit_now(&prepared(c)), Err(Failure::Refused)));
+    assert!(matches!(s.commit_test(&prepared(c)), Err(Failure::Refused)));
     assert_eq!(get(&s, b"k"), None);
     let c = candidate(
         &s,
@@ -410,7 +406,7 @@ fn control_generation_and_overflow_are_refused_before_any_effect() {
             value: Secret::held(7u64.to_le_bytes().to_vec()),
         }],
     );
-    assert!(matches!(s.commit_now(&prepared(c)), Err(Failure::Refused)));
+    assert!(matches!(s.commit_test(&prepared(c)), Err(Failure::Refused)));
     s.guard()
         .unwrap()
         .records
@@ -418,7 +414,7 @@ fn control_generation_and_overflow_are_refused_before_any_effect() {
         .or_default()
         .insert(NS.to_vec(), Secret::held(u64::MAX.to_le_bytes().to_vec()));
     assert!(matches!(
-        s.commit_now(&prepared(candidate(&s, 4, vec![put(b"k", b"v")]))),
+        s.commit_test(&prepared(candidate(&s, 4, vec![put(b"k", b"v")]))),
         Err(Failure::Refused)
     ));
     assert_eq!(get(&s, b"k"), None);
@@ -465,13 +461,13 @@ fn fresh_requires_completely_empty_records_and_validates_native_settings() {
         expected: ExpectedValue::Absent,
     });
     assert!(matches!(
-        a.commit_now(&prepared(c)).unwrap().decision,
-        Decision::ExpiredUnknown
+        a.commit_test(&prepared(c)).unwrap().decision,
+        Decision::Fenced
     ));
 }
 
 #[test]
-fn initialization_cannot_regrant_legacy_partial_or_receipt_only_datasets() {
+fn initialization_cannot_regrant_legacy_partial_or_slot_row_only_datasets() {
     let s = store();
     s.guard()
         .unwrap()
@@ -482,27 +478,35 @@ fn initialization_cannot_regrant_legacy_partial_or_receipt_only_datasets() {
     let init = prepared(initialization(&s));
     assert!(control::initialization(init.candidate(), s.info.dataset));
     assert!(matches!(
-        s.commit_now(&init).unwrap().decision,
-        Decision::ExpiredUnknown
+        s.commit_test(&init).unwrap().decision,
+        Decision::Fenced
     ));
     s.guard().unwrap().records.clear();
     bootstrap(&s);
+    s.commit_test(&prepared(candidate(&s, 50, vec![put(b"row", b"v")])))
+        .unwrap();
     s.guard().unwrap().records.clear();
     let mut init = initialization(&s);
     init.id.operation = 100u128.to_le_bytes();
     assert!(matches!(
-        s.commit_now(&prepared(init)).unwrap().decision,
-        Decision::ExpiredUnknown
+        s.commit_test(&prepared(init)).unwrap().decision,
+        Decision::Fenced
     ));
 }
 
 #[test]
-fn retired_receipt_replays_for_at_least_one_day_then_cannot_execute() {
+fn closing_a_writer_deletes_its_rows_and_a_late_copy_is_fenced() {
     let s = store();
-    s.guard().unwrap().elapsed = Some(Duration::ZERO);
     bootstrap(&s);
     let original = prepared(candidate(&s, 2, vec![put(b"a", b"v")]));
-    s.commit_now(&original).unwrap();
+    s.commit_test(&original).unwrap();
+    assert_eq!(
+        s.guard().unwrap().slots[&WRITER]
+            .iter()
+            .filter(|r| r.seq != 0)
+            .count(),
+        1
+    );
     replace_writer(
         &s,
         3,
@@ -511,24 +515,12 @@ fn retired_receipt_replays_for_at_least_one_day_then_cannot_execute() {
             admitted_through: 1,
         },
     );
-    s.guard().unwrap().elapsed = Some(Duration::from_secs(86399));
-    {
-        let mut state = s.guard().unwrap();
-        s.collect_receipts(&mut state);
-    }
+    assert!(!s.guard().unwrap().slots.contains_key(&WRITER));
     assert!(matches!(
-        s.commit_now(&original).unwrap().decision,
-        Decision::Applied(_)
+        s.commit_test(&original).unwrap().decision,
+        Decision::Fenced
     ));
-    s.guard().unwrap().elapsed = Some(Duration::from_secs(86400));
-    {
-        let mut state = s.guard().unwrap();
-        s.collect_receipts(&mut state);
-    }
-    assert!(matches!(
-        s.commit_now(&original).unwrap().decision,
-        Decision::ExpiredUnknown
-    ));
+    assert_eq!(get(&s, b"a"), Some(b"v".to_vec()));
 }
 
 #[test]
@@ -544,7 +536,7 @@ fn generation_records_are_readable_predicates_and_point_delete_is_atomic() {
         address: at.clone(),
         expected: ExpectedValue::Absent,
     });
-    s.commit_now(&prepared(c)).unwrap();
+    s.commit_test(&prepared(c)).unwrap();
     let r = s
         .read_now(&Read {
             dataset: s.info.dataset,
@@ -579,7 +571,7 @@ fn generation_records_are_readable_predicates_and_point_delete_is_atomic() {
         address: at,
         expected: ExpectedValue::Exact(Secret::held(1u64.to_le_bytes().to_vec())),
     });
-    s.commit_now(&prepared(c)).unwrap();
+    s.commit_test(&prepared(c)).unwrap();
     assert!(get(&s, b"a").is_none());
     assert!(get(&s, b"b").is_none());
     assert_eq!(s.scan_now(&scan(&s)).unwrap().generation, 2);
@@ -632,7 +624,7 @@ fn primitive_trait_entrypoints_and_normal_door_are_live() {
 fn scan_byte_budget_never_returns_a_false_exhaustion_or_oversized_page() {
     let s = store();
     bootstrap(&s);
-    s.commit_now(&prepared(candidate(
+    s.commit_test(&prepared(candidate(
         &s,
         2,
         vec![put(b"a", b"12"), put(b"b", b"34")],
@@ -682,7 +674,7 @@ fn control_puts_require_known_key_exact_predicate_and_monotonic_successor() {
             value: Secret::held(initial.to_vec()),
         }],
     );
-    assert!(matches!(s.commit_now(&prepared(c)), Err(Failure::Refused)));
+    assert!(matches!(s.commit_test(&prepared(c)), Err(Failure::Refused)));
     c = candidate(
         &s,
         3,
@@ -701,7 +693,7 @@ fn control_puts_require_known_key_exact_predicate_and_monotonic_successor() {
         },
         expected: ExpectedValue::Absent,
     });
-    assert!(matches!(s.commit_now(&prepared(c)), Err(Failure::Refused)));
+    assert!(matches!(s.commit_test(&prepared(c)), Err(Failure::Refused)));
     replace_writer(
         &s,
         4,
@@ -733,7 +725,7 @@ fn control_puts_require_known_key_exact_predicate_and_monotonic_successor() {
             .to_vec(),
         )),
     });
-    assert!(matches!(s.commit_now(&prepared(c)), Err(Failure::Refused)));
+    assert!(matches!(s.commit_test(&prepared(c)), Err(Failure::Refused)));
     assert!(get(&s, b"unapplied").is_none());
     let c = candidate(
         &s,
@@ -744,7 +736,7 @@ fn control_puts_require_known_key_exact_predicate_and_monotonic_successor() {
             exact_key_length: 17,
         }],
     );
-    assert!(matches!(s.commit_now(&prepared(c)), Err(Failure::Refused)));
+    assert!(matches!(s.commit_test(&prepared(c)), Err(Failure::Refused)));
 }
 
 #[test]
@@ -761,7 +753,7 @@ fn present_corrupt_authority_is_distinct_from_missing_or_closed_authority() {
             .insert(key.to_vec(), Secret::held(value));
     };
     corrupt(control::DATASET_KEY, b"broken".to_vec());
-    assert!(matches!(s.commit_now(&p), Err(Failure::Corrupt)));
+    assert!(matches!(s.commit_test(&p), Err(Failure::Corrupt)));
     corrupt(
         control::DATASET_KEY,
         control::Dataset {
@@ -772,7 +764,7 @@ fn present_corrupt_authority_is_distinct_from_missing_or_closed_authority() {
         .unwrap()
         .to_vec(),
     );
-    assert!(matches!(s.commit_now(&p), Err(Failure::Corrupt)));
+    assert!(matches!(s.commit_test(&p), Err(Failure::Corrupt)));
     corrupt(
         control::DATASET_KEY,
         control::Dataset {
@@ -784,7 +776,7 @@ fn present_corrupt_authority_is_distinct_from_missing_or_closed_authority() {
         .to_vec(),
     );
     corrupt(&control::writer_key(WRITER), b"broken".to_vec());
-    assert!(matches!(s.commit_now(&p), Err(Failure::Corrupt)));
+    assert!(matches!(s.commit_test(&p), Err(Failure::Corrupt)));
     s.guard()
         .unwrap()
         .records
@@ -792,8 +784,8 @@ fn present_corrupt_authority_is_distinct_from_missing_or_closed_authority() {
         .unwrap()
         .remove(control::writer_key(WRITER).as_slice());
     assert!(matches!(
-        s.commit_now(&p).unwrap().decision,
-        Decision::ExpiredUnknown
+        s.commit_test(&p).unwrap().decision,
+        Decision::Fenced
     ));
     assert!(get(&s, b"a").is_none());
 }
@@ -812,7 +804,7 @@ fn time_precedes_predicate_and_stale_control_predicate_precedes_effect_validatio
         before: Some(100),
     });
     assert!(matches!(
-        s.commit_now(&prepared(c)).unwrap().decision,
+        s.commit_test(&prepared(c)).unwrap().decision,
         Decision::TimeGuardFailed { .. }
     ));
     let at = Address {
@@ -849,7 +841,7 @@ fn time_precedes_predicate_and_stale_control_predicate_precedes_effect_validatio
         expected: ExpectedValue::Exact(Secret::held(old.to_vec())),
     });
     assert!(matches!(
-        s.commit_now(&prepared(c)).unwrap().decision,
+        s.commit_test(&prepared(c)).unwrap().decision,
         Decision::ConditionConflict
     ));
     assert!(get(&s, b"a").is_none());
@@ -959,4 +951,205 @@ fn lifecycle_inspection_reads_actual_state_and_never_calls_nonempty_empty() {
         .unwrap()
         .insert(lifecycle::ADMISSION_KEY.to_vec(), Secret::held(vec![9]));
     assert!(fresh.connect_binding(Some(&binding)).is_err());
+}
+
+impl MemoryV4 {
+    /// Test-only commit: each operation keys its own slot (seq 1), so a resend of the
+    /// same op replays and another body at that op is OPID_CONFLICT; a candidate that
+    /// proves itself single-shot travels self-fenced.
+    fn commit_test(&self, p: &PreparedCandidate<Own>) -> Result<Committed<Own>, Failure> {
+        let slot = if SelfFenced::check(p).is_ok() {
+            CommitSlot::decode(SLOT_SELF_FENCED, 0)
+        } else {
+            let op = p.candidate().id.operation;
+            CommitSlot::decode(u32::from(u16::from_le_bytes([op[0], op[1]])), 1)
+        };
+        self.commit_now(p, slot.expect("valid test slot"))
+    }
+}
+
+/// The SDK conformance subject: the real commit rule behind a host-side adapter.
+mod conformance {
+    use super::*;
+    use busbar_contract::abi::sdk::store::v4::conformance as cases;
+    use busbar_contract::plugin::TestKernelSeal;
+    use std::sync::Arc;
+
+    pub(super) struct Subject(pub(super) MemoryV4);
+
+    fn own(value: &Secret<Vec<u8>>) -> Secret<Vec<u8>, Own> {
+        Secret::held(value.expose(&TestKernelSeal).clone())
+    }
+    fn kernel(value: &Secret<Vec<u8>, Own>, owner: &Own) -> Secret<Vec<u8>> {
+        Secret::new(value.expose_own(owner).clone())
+    }
+    fn candidate(host: &PreparedCandidate) -> PreparedCandidate<Own> {
+        let c = host.candidate();
+        PreparedCandidate::new(Candidate {
+            id: c.id,
+            codec: c.codec,
+            predicates: c
+                .predicates
+                .iter()
+                .map(|p| Predicate {
+                    address: p.address.clone(),
+                    expected: match &p.expected {
+                        ExpectedValue::Absent => ExpectedValue::Absent,
+                        ExpectedValue::Exact(v) => ExpectedValue::Exact(own(v)),
+                    },
+                })
+                .collect(),
+            mutations: c
+                .mutations
+                .iter()
+                .map(|m| match m {
+                    Mutation::Put { address, value } => Mutation::Put {
+                        address: address.clone(),
+                        value: own(value),
+                    },
+                    Mutation::Delete(a) => Mutation::Delete(a.clone()),
+                    Mutation::DeleteRange {
+                        namespace,
+                        prefix,
+                        exact_key_length,
+                    } => Mutation::DeleteRange {
+                        namespace: *namespace,
+                        prefix: prefix.clone(),
+                        exact_key_length: *exact_key_length,
+                    },
+                })
+                .collect(),
+            time: c.time,
+            result: own(&c.result),
+        })
+        .unwrap()
+    }
+
+    impl PersistenceBackend for Subject {
+        fn info(&self) -> BackendInfo {
+            self.0.info
+        }
+        fn read(&self, request: Arc<Read>) -> Call<'_, ReadResult> {
+            let answer = self.0.read_now(&request).map(|result| match result {
+                ReadResult::Values {
+                    observed_at,
+                    values,
+                } => ReadResult::Values {
+                    observed_at,
+                    values: values
+                        .iter()
+                        .map(|v| v.as_ref().map(|v| kernel(v, &self.0.owner)))
+                        .collect(),
+                },
+                ReadResult::TimeGuardFailed { observed_at } => {
+                    ReadResult::TimeGuardFailed { observed_at }
+                }
+            });
+            Box::pin(async move { answer })
+        }
+        fn scan(&self, _: Arc<Scan>) -> Call<'_, Page> {
+            Box::pin(async { Err(Failure::Unavailable) })
+        }
+        fn commit(&self, host: PreparedCandidate, key: CommitKey) -> Call<'_, Decision> {
+            let (slot, seq) = key.wire();
+            let answer = CommitSlot::decode(slot, seq)
+                .ok_or(Failure::Refused)
+                .and_then(|slot| self.0.commit_now(&candidate(&host), slot))
+                .map(|committed| match committed.decision {
+                    Decision::Applied(_) => Decision::Applied(Secret::new(Vec::new())),
+                    Decision::ConditionConflict => Decision::ConditionConflict,
+                    Decision::TimeGuardFailed { observed_at } => {
+                        Decision::TimeGuardFailed { observed_at }
+                    }
+                    Decision::OpIdConflict => Decision::OpIdConflict,
+                    Decision::Fenced => Decision::Fenced,
+                    Decision::Stale => Decision::Stale,
+                });
+            Box::pin(async move { answer })
+        }
+        fn clock(&self, _: DatasetId) -> Call<'_, ClockObservation> {
+            let answer = self.0.guard().and_then(|s| self.0.observation(&s));
+            Box::pin(async move { answer })
+        }
+    }
+
+    impl cases::Subject for Subject {
+        fn backend(&self) -> &dyn PersistenceBackend {
+            self
+        }
+        fn slot_rows(&self, writer: [u8; 16]) -> usize {
+            self.0
+                .guard()
+                .unwrap()
+                .slots
+                .get(&writer)
+                .map_or(0, |rows| rows.iter().filter(|row| row.seq != 0).count())
+        }
+        fn jump_clock(&self, seconds: u64) -> bool {
+            let mut state = self.0.guard().unwrap();
+            state.now = Some(state.now.unwrap_or(100) + seconds);
+            true
+        }
+    }
+
+    fn subject() -> Subject {
+        Subject(store())
+    }
+    fn run(future: impl std::future::Future<Output = ()>) {
+        futures::executor::block_on(future);
+    }
+
+    #[test]
+    fn detached_original_after_reuse() {
+        run(cases::detached_original_after_reuse(&subject()));
+    }
+    #[test]
+    fn initialize_lost_reply() {
+        run(cases::initialize_lost_reply(&subject()));
+    }
+    #[test]
+    fn initialize_race_lost_reply() {
+        run(cases::initialize_race_lost_reply(&subject()));
+    }
+    #[test]
+    fn register_race() {
+        run(cases::register_race(&subject()));
+    }
+    #[test]
+    fn duplicate_and_conflict_replay() {
+        run(cases::duplicate_and_conflict_replay(&subject()));
+    }
+    #[test]
+    fn zombie_fenced_in_doubt() {
+        run(cases::zombie_fenced_in_doubt(&subject()));
+    }
+    #[test]
+    fn clean_exit_and_crash() {
+        run(cases::clean_exit_and_crash(&subject()));
+    }
+    /// 8.10: 1M commits and a +48 h clock jump leave at most peak rows, and the
+    /// memory store's retained state is flat (no per-commit growth).
+    #[test]
+    fn no_growth() {
+        let subject = subject();
+        run(async {
+            assert!(cases::no_growth(&subject, cases::NO_GROWTH_COMMITS, 64).await);
+        });
+        let state = subject.0.guard().unwrap();
+        assert_eq!(state.slots.len(), 1);
+        assert!(state
+            .slots
+            .values()
+            .all(|rows| rows.len() <= 64 && rows.capacity() <= 64));
+    }
+}
+
+/// 8.12: the build refuses a receipt-era (physical_version 1) dataset.
+#[test]
+fn physical_version_is_two_and_one_is_refused() {
+    let mut s = store();
+    assert_eq!(s.info.physical_version, 2);
+    bootstrap(&s);
+    s.info.physical_version = 1;
+    assert_eq!(s.inspect_now(), Err(Failure::Corrupt));
 }
