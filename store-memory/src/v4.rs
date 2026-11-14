@@ -397,7 +397,7 @@ impl MemoryV4 {
         };
         let fresh = s.records.is_empty()
             && s.receipts.is_empty()
-            && control::initialization(c, self.info.dataset);
+            && control::initialization(p, self.info.dataset);
         if !fresh {
             let Some(root) = s.get(control::NAMESPACE.0, control::DATASET_KEY) else {
                 return answer(Decision::ExpiredUnknown);

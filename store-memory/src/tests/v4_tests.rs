@@ -480,7 +480,7 @@ fn initialization_cannot_regrant_legacy_partial_or_receipt_only_datasets() {
         .or_default()
         .insert(b"legacy".to_vec(), Secret::held(vec![1]));
     let init = prepared(initialization(&s));
-    assert!(control::initialization(init.candidate(), s.info.dataset));
+    assert!(control::initialization(&init, s.info.dataset));
     assert!(matches!(
         s.commit_now(&init).unwrap().decision,
         Decision::ExpiredUnknown
