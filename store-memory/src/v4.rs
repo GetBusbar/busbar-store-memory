@@ -8,7 +8,8 @@ use busbar_contract::abi::sdk::store::v4::backend::{Backend, CommitSlot, Committ
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
-use std::collections::{HashMap, VecDeque};
+use foldhash::HashMap;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -635,7 +636,7 @@ impl MemoryV4 {
                     .try_reserve(count)
                     .map_err(|_| Failure::Overloaded)?;
             } else {
-                let mut records = HashMap::new();
+                let mut records = HashMap::default();
                 records
                     .try_reserve(count)
                     .map_err(|_| Failure::Overloaded)?;
@@ -748,7 +749,7 @@ impl State {
     fn compact(&mut self) {
         const FLOOR: usize = 64;
         if self.receipts.capacity() > FLOOR && self.receipts.len() <= self.receipts.capacity() / 4 {
-            let mut fresh = HashMap::new();
+            let mut fresh = HashMap::default();
             if fresh.try_reserve(self.receipts.len()).is_ok() {
                 self.count_moved(self.receipts.len());
                 fresh.extend(self.receipts.drain());
@@ -764,7 +765,7 @@ impl State {
             }
         }
         if self.parked.capacity() > FLOOR && self.parked.len() <= self.parked.capacity() / 4 {
-            let mut fresh = HashMap::new();
+            let mut fresh = HashMap::default();
             if fresh.try_reserve(self.parked.len()).is_ok() {
                 self.count_moved(self.parked.len());
                 fresh.extend(self.parked.drain());
