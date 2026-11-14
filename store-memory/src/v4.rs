@@ -8,7 +8,8 @@ use busbar_contract::abi::sdk::store::v4::backend::{Backend, Committed};
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
-use std::collections::HashMap;
+use foldhash::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +37,10 @@ struct Receipt {
 struct State {
     records: HashMap<[u8; 16], NamespaceRecords>,
     receipts: HashMap<ReceiptKey, Receipt>,
+    /// Receipt keys in publication order, which is age order: only the front can outlive its day.
+    aging: VecDeque<ReceiptKey>,
+    /// Receipts past their day whose writer has not retired their epoch yet: writer, then epoch, then operations.
+    parked: HashMap<[u8; 16], BTreeMap<u64, Vec<[u8; 16]>>>,
     #[cfg(test)]
     now: Option<u64>,
     #[cfg(test)]
@@ -235,12 +240,18 @@ impl MemoryV4 {
             });
         }
         let _ = s;
+        // The backend is its own clock authority: this is the one wall-clock read per observation.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the backend is the dataset's own clock authority, so this single wall-clock read is the seam"
+        )]
+        let unix_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Failure::Unavailable)?
+            .as_secs();
         Ok(ClockObservation {
             authority: self.info.clock_authority,
-            unix_seconds: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| Failure::Unavailable)?
-                .as_secs(),
+            unix_seconds,
         })
     }
     fn elapsed(&self, s: &State) -> Duration {
@@ -249,7 +260,12 @@ impl MemoryV4 {
             return elapsed;
         }
         let _ = s;
-        self.started.elapsed()
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the backend is the dataset's own monotonic clock authority, so this single read is the seam"
+        )]
+        let age = self.started.elapsed();
+        age
     }
     fn dataset(&self, id: DatasetId) -> Result<(), Failure> {
         if id == self.info.dataset {
@@ -488,7 +504,7 @@ impl MemoryV4 {
             result,
             observed: observed_at,
             execution_epoch: c.id.execution_epoch,
-            applied: self.elapsed(&s),
+            applied: Duration::ZERO,
         };
         // Count puts by namespace; reserve existing tables and prepare new tables
         // without publishing any record, receipt, or new namespace yet.
@@ -509,7 +525,7 @@ impl MemoryV4 {
                     .try_reserve(count)
                     .map_err(|_| Failure::Overloaded)?;
             } else {
-                let mut records = HashMap::new();
+                let mut records = HashMap::default();
                 records
                     .try_reserve(count)
                     .map_err(|_| Failure::Overloaded)?;
@@ -521,6 +537,7 @@ impl MemoryV4 {
             .try_reserve(new_namespaces.len())
             .map_err(|_| Failure::Overloaded)?;
         s.receipts.try_reserve(1).map_err(|_| Failure::Overloaded)?;
+        s.aging.try_reserve(1).map_err(|_| Failure::Overloaded)?;
         // From here onward all operations are infallible and hold the same guard.
         for (ns, records) in new_namespaces {
             s.records.insert(ns, records);
@@ -538,35 +555,90 @@ impl MemoryV4 {
         // Age from publication, after preparation and effects, never from a caller clock.
         receipt.applied = self.elapsed(&s);
         s.receipts.insert(receipt_key, receipt);
+        s.aging.push_back(receipt_key);
         self.collect_receipts(&mut s);
         answer(Decision::Applied(returned))
     }
+    /// The epoch this writer's control record has retired, if the record exists and decodes.
+    fn retired_through(
+        &self,
+        records: &HashMap<[u8; 16], NamespaceRecords>,
+        writer: [u8; 16],
+    ) -> Option<u64> {
+        let key = control::writer_key(writer);
+        records
+            .get(&control::NAMESPACE.0)
+            .and_then(|rows| rows.get(key.as_slice()))
+            .and_then(|v| control::Writer::decode(v.expose_own(&self.owner)))
+            .map(|w| w.retired_through)
+    }
     fn collect_receipts(&self, s: &mut State) {
         let elapsed = self.elapsed(s);
-        let records = &s.records;
-        s.receipts.retain(|(writer, _), r| {
-            if elapsed.saturating_sub(r.applied) < Duration::from_secs(86400) {
-                return true;
+        // Receipts past their day leave the queue; a retired one is dropped, any other waits parked
+        // under its writer until that writer retires its epoch.
+        while let Some(key) = s.aging.front().copied() {
+            let Some((applied, epoch)) =
+                s.receipts.get(&key).map(|r| (r.applied, r.execution_epoch))
+            else {
+                s.aging.pop_front();
+                continue;
+            };
+            if elapsed.saturating_sub(applied) < Duration::from_secs(86400) {
+                break;
             }
-            let key = control::writer_key(*writer);
-            let retired = records
-                .get(&control::NAMESPACE.0)
-                .and_then(|rows| rows.get(key.as_slice()))
-                .and_then(|v| control::Writer::decode(v.expose_own(&self.owner)))
-                .is_some_and(|w| r.execution_epoch <= w.retired_through);
-            !retired
-        });
+            s.aging.pop_front();
+            if self
+                .retired_through(&s.records, key.0)
+                .is_some_and(|through| epoch <= through)
+            {
+                s.receipts.remove(&key);
+            } else {
+                s.parked
+                    .entry(key.0)
+                    .or_default()
+                    .entry(epoch)
+                    .or_default()
+                    .push(key.1);
+            }
+        }
+        // Only writers with parked receipts are looked at; one emptied writer is forgotten per pass.
+        let mut emptied = None;
+        for (writer, by_epoch) in &mut s.parked {
+            if let Some(through) = self.retired_through(&s.records, *writer) {
+                let kept = by_epoch.split_off(&through.saturating_add(1));
+                for (_, operations) in std::mem::replace(by_epoch, kept) {
+                    for operation in operations {
+                        s.receipts.remove(&(*writer, operation));
+                    }
+                }
+            }
+            if by_epoch.is_empty() {
+                emptied = Some(*writer);
+            }
+        }
+        if let Some(writer) = emptied {
+            s.parked.remove(&writer);
+        }
     }
 }
 fn settings(input: &[u8]) -> Result<usize, String> {
     if input.trim_ascii().is_empty() {
         return Ok(usize::MAX);
     }
+    #[expect(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "config: the plugin settings document is parsed once at open"
+    )]
     let value: serde_json::Value =
         serde_json::from_slice(input).map_err(|e| format!("invalid memory plugin config: {e}"))?;
     if value.is_null() {
         return Ok(usize::MAX);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal text is built only on a malformed settings document"
+    )]
     let map = value.as_object().ok_or_else(|| {
         let got = match &value {
             serde_json::Value::Bool(_) => "a boolean",
@@ -577,6 +649,10 @@ fn settings(input: &[u8]) -> Result<usize, String> {
         format!("invalid memory plugin config: expected a JSON object, got {got}")
     })?;
     if let Some(key) = map.keys().find(|key| key.as_str() != "input_budget_bytes") {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the refusal text is built only on an unknown setting"
+        )]
         return Err(format!(
             "invalid memory plugin config: unknown setting `{key}` (accepted: input_budget_bytes)"
         ));
@@ -593,6 +669,10 @@ fn settings(input: &[u8]) -> Result<usize, String> {
 fn identity() -> Result<[u8; 16], String> {
     loop {
         let mut id = [0; 16];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: identities are drawn once when the store opens"
+        )]
         getrandom::fill(&mut id).map_err(|_| "OS entropy unavailable")?;
         if id != [0; 16] {
             return Ok(id);
@@ -615,6 +695,11 @@ impl Backend for MemoryV4 {
         _: &[&[u8]],
         _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the monotonic origin is read once when the store opens"
+        )]
+        let started = Instant::now();
         Ok(Self {
             owner: Own::here(),
             budget: settings(input)?,
@@ -625,7 +710,7 @@ impl Backend for MemoryV4 {
                 physical_version: 1,
                 durability: Durability::Ephemeral,
             },
-            started: Instant::now(),
+            started,
             state: Mutex::new(State::default()),
         })
     }
