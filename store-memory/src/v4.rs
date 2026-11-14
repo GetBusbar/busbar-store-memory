@@ -112,12 +112,10 @@ fn bytes(source: &[u8]) -> Result<Vec<u8>, Failure> {
     Ok(v)
 }
 fn protected(source: &[u8], _own: &Own) -> Result<Value, Failure> {
-    let mut value = zeroize::Zeroizing::new(Vec::new());
-    let v = &mut *value;
-    v.try_reserve_exact(source.len())
+    let mut value = busbar_contract::secure::SecureVec::with_capacity(source.len())
         .map_err(|_| Failure::Overloaded)?;
-    v.extend_from_slice(source);
-    Ok(Secret::held(std::mem::take(&mut *value)))
+    value.extend(source).map_err(|_| Failure::Overloaded)?;
+    Ok(Secret::held(value.into_vec()))
 }
 impl State {
     fn get(&self, namespace: [u8; 16], key: &[u8]) -> Option<&Value> {

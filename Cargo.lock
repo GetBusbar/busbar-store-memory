@@ -482,7 +482,6 @@ dependencies = [
  "jsonschema",
  "serde_json",
  "smallvec",
- "zeroize",
 ]
 
 [[package]]
