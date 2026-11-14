@@ -678,9 +678,99 @@ impl MemoryV4 {
                 }
             }
         }
-        record(&mut s, APPLIED)?;
-        if let Some(writer) = closed {
-            s.slots.remove(&writer);
+        if popped {
+            s.compact();
+        }
+    }
+    /// Collect a writer's set-aside receipts that its new fence now covers.
+    fn release_parked(&self, s: &mut State, writer: [u8; 16]) {
+        let Some(floor) = self.retired_floor(&s.records, writer) else {
+            return;
+        };
+        let State {
+            receipts,
+            parked,
+            #[cfg(test)]
+            receipt_visits,
+            ..
+        } = s;
+        let Some(epochs) = parked.get_mut(&writer) else {
+            return;
+        };
+        epochs.retain(|epoch, ops| {
+            #[cfg(test)]
+            {
+                *receipt_visits += 1;
+            }
+            if *epoch > floor {
+                return true;
+            }
+            for &(operation, seq) in ops.iter() {
+                #[cfg(test)]
+                {
+                    *receipt_visits += 1;
+                }
+                let key = (writer, operation);
+                if receipts.get(&key).is_some_and(|r| r.seq == seq) {
+                    receipts.remove(&key);
+                }
+            }
+            false
+        });
+        if epochs.is_empty() {
+            parked.remove(&writer);
+        }
+        s.compact();
+    }
+}
+impl State {
+    fn park(&mut self, key: ReceiptKey, epoch: u64, seq: u64) -> Result<(), Failure> {
+        let full = |_| Failure::Overloaded;
+        if !self.parked.contains_key(&key.0) {
+            self.parked.try_reserve(1).map_err(full)?;
+        }
+        let epochs = self.parked.entry(key.0).or_default();
+        if !epochs.contains_key(&epoch) {
+            epochs.try_reserve(1).map_err(full)?;
+        }
+        let ops = epochs.entry(epoch).or_default();
+        ops.try_reserve(1).map_err(full)?;
+        ops.push((key.1, seq));
+        Ok(())
+    }
+    /// Return the slots of collected receipts once occupancy falls to a quarter. Rebuilding is
+    /// fallible and amortized over the removals that made it worthwhile; on failure it waits.
+    fn count_moved(&mut self, _moved: usize) {
+        #[cfg(test)]
+        {
+            self.receipt_visits += _moved as u64;
+        }
+    }
+    fn compact(&mut self) {
+        const FLOOR: usize = 64;
+        if self.receipts.capacity() > FLOOR && self.receipts.len() <= self.receipts.capacity() / 4 {
+            let mut fresh = HashMap::new();
+            if fresh.try_reserve(self.receipts.len()).is_ok() {
+                self.count_moved(self.receipts.len());
+                fresh.extend(self.receipts.drain());
+                self.receipts = fresh;
+            }
+        }
+        if self.aging.capacity() > FLOOR && self.aging.len() <= self.aging.capacity() / 4 {
+            let mut fresh = VecDeque::new();
+            if fresh.try_reserve_exact(self.aging.len()).is_ok() {
+                self.count_moved(self.aging.len());
+                fresh.extend(self.aging.drain(..));
+                self.aging = fresh;
+            }
+        }
+        if self.parked.capacity() > FLOOR && self.parked.len() <= self.parked.capacity() / 4 {
+            let mut fresh = HashMap::new();
+            if fresh.try_reserve(self.parked.len()).is_ok() {
+                self.count_moved(self.parked.len());
+                fresh.extend(self.parked.drain());
+                self.parked = fresh;
+            }
         }
         answer(Decision::Applied(Secret::held(Vec::new())))
     }
