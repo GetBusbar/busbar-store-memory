@@ -8,7 +8,7 @@ use busbar_contract::abi::sdk::store::v4::backend::{Backend, Committed};
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,21 +25,42 @@ busbar_contract::store_v4_door!(
 type Value = Secret<Vec<u8>, Own>;
 type NamespaceRecords = HashMap<Vec<u8>, Value>;
 type ReceiptKey = ([u8; 16], [u8; 16]);
+/// Minimum receipt age before collection, in this process's monotonic time.
+const RETENTION: Duration = Duration::from_secs(86400);
 struct Receipt {
     fingerprint: [u8; 32],
     result: Value,
     observed: ClockObservation,
     execution_epoch: u64,
-    applied: Duration,
+    /// Publication sequence; tells a live receipt from an earlier one under the same key.
+    seq: u64,
 }
+/// A receipt in publication order, until it is a full retention period old.
+#[derive(Clone, Copy)]
+struct Aging {
+    applied: Duration,
+    key: ReceiptKey,
+    seq: u64,
+}
+/// Aged receipts whose execution epoch was not yet fenced: writer -> epoch -> (operation, seq).
+type Parked = HashMap<[u8; 16], HashMap<u64, Vec<([u8; 16], u64)>>>;
 #[derive(Default)]
 struct State {
     records: HashMap<[u8; 16], NamespaceRecords>,
+    /// Receipt index by attempt identity: replay and conflict lookups are one probe.
     receipts: HashMap<ReceiptKey, Receipt>,
+    /// Receipts younger than the retention period, oldest first (monotonic publication time).
+    aging: VecDeque<Aging>,
+    /// Old enough to collect but still replayable because their epoch is not retired.
+    parked: Parked,
+    next_seq: u64,
     #[cfg(test)]
     now: Option<u64>,
     #[cfg(test)]
     elapsed: Option<Duration>,
+    /// Receipt entries examined or moved by collection, release and compaction.
+    #[cfg(test)]
+    receipt_visits: u64,
 }
 /// Ephemeral neutral primitive backend, with one serialization guard.
 pub(crate) struct MemoryV4 {
@@ -66,6 +87,21 @@ fn protected(source: &[u8], _own: &Own) -> Result<Value, Failure> {
         .map_err(|_| Failure::Overloaded)?;
     v.extend_from_slice(source);
     Ok(Secret::held(std::mem::take(&mut *value)))
+}
+#[cfg(test)]
+impl State {
+    /// Slots held by receipt bookkeeping, whether occupied or not.
+    fn receipt_slots(&self) -> usize {
+        self.receipts.capacity()
+            + self.aging.capacity()
+            + self.parked.capacity()
+            + self
+                .parked
+                .values()
+                .flat_map(HashMap::values)
+                .map(Vec::capacity)
+                .sum::<usize>()
+    }
 }
 impl State {
     fn get(&self, namespace: [u8; 16], key: &[u8]) -> Option<&Value> {
@@ -394,6 +430,7 @@ impl MemoryV4 {
                 return answer(Decision::ConditionConflict);
             }
         }
+        let mut touches_control = false;
         for m in &c.mutations {
             let (ns, key, value) = match m {
                 Mutation::Put { address, value } => {
@@ -405,6 +442,7 @@ impl MemoryV4 {
             if ns == control::GENERATION_NAMESPACE.0 {
                 return Err(Failure::Refused);
             }
+            touches_control |= ns == control::NAMESPACE.0;
             if ns == control::NAMESPACE.0 && !fresh {
                 let key = key.ok_or(Failure::Refused)?;
                 let value = value.ok_or(Failure::Refused)?;
@@ -483,13 +521,25 @@ impl MemoryV4 {
         }
         let result = protected(c.result.expose_own(&self.owner), &self.owner)?;
         let returned = protected(c.result.expose_own(&self.owner), &self.owner)?;
-        let mut receipt = Receipt {
+        let receipt = Receipt {
             fingerprint: p.fingerprint(),
             result,
             observed: observed_at,
             execution_epoch: c.id.execution_epoch,
-            applied: self.elapsed(&s),
+            seq: s.next_seq,
         };
+        // Writers whose fence this commit replaces; their parked receipts are rechecked.
+        let mut fenced = Vec::new();
+        if touches_control {
+            fenced = reserve(c.mutations.len())?;
+            for ((ns, key), _) in &effects {
+                if *ns == control::NAMESPACE.0 {
+                    if let Some(control::Key::Writer(writer)) = control::Key::decode(key) {
+                        fenced.push(writer);
+                    }
+                }
+            }
+        }
         // Count puts by namespace; reserve existing tables and prepare new tables
         // without publishing any record, receipt, or new namespace yet.
         let mut put_namespaces = reserve(effects.len())?;
@@ -521,6 +571,7 @@ impl MemoryV4 {
             .try_reserve(new_namespaces.len())
             .map_err(|_| Failure::Overloaded)?;
         s.receipts.try_reserve(1).map_err(|_| Failure::Overloaded)?;
+        s.aging.try_reserve(1).map_err(|_| Failure::Overloaded)?;
         // From here onward all operations are infallible and hold the same guard.
         for (ns, records) in new_namespaces {
             s.records.insert(ns, records);
@@ -536,26 +587,161 @@ impl MemoryV4 {
             }
         }
         // Age from publication, after preparation and effects, never from a caller clock.
-        receipt.applied = self.elapsed(&s);
+        let applied = self.elapsed(&s);
+        s.aging.push_back(Aging {
+            applied,
+            key: receipt_key,
+            seq: receipt.seq,
+        });
+        s.next_seq = s.next_seq.wrapping_add(1);
         s.receipts.insert(receipt_key, receipt);
+        for writer in fenced {
+            self.release_parked(&mut s, writer);
+        }
         self.collect_receipts(&mut s);
         answer(Decision::Applied(returned))
     }
+    /// The writer's durable retired floor, if its fence record is present and valid.
+    fn retired_floor(
+        &self,
+        records: &HashMap<[u8; 16], NamespaceRecords>,
+        writer: [u8; 16],
+    ) -> Option<u64> {
+        let key = control::writer_key(writer);
+        records
+            .get(&control::NAMESPACE.0)
+            .and_then(|rows| rows.get(key.as_slice()))
+            .and_then(|v| control::Writer::decode(v.expose_own(&self.owner)))
+            .map(|w| w.retired_through)
+    }
+    /// Collect receipts that are a full retention period old and whose execution epoch is
+    /// retired; set aside old ones whose epoch is still live. Only the oldest queue entries are
+    /// examined, so a commit pays for what has expired, never for what is retained.
     fn collect_receipts(&self, s: &mut State) {
         let elapsed = self.elapsed(s);
-        let records = &s.records;
-        s.receipts.retain(|(writer, _), r| {
-            if elapsed.saturating_sub(r.applied) < Duration::from_secs(86400) {
+        let mut popped = false;
+        while let Some(&Aging { applied, key, seq }) = s.aging.front() {
+            #[cfg(test)]
+            {
+                s.receipt_visits += 1;
+            }
+            if elapsed.saturating_sub(applied) < RETENTION {
+                break;
+            }
+            if let Some(epoch) = s
+                .receipts
+                .get(&key)
+                .filter(|r| r.seq == seq)
+                .map(|r| r.execution_epoch)
+            {
+                if self
+                    .retired_floor(&s.records, key.0)
+                    .is_some_and(|floor| epoch <= floor)
+                {
+                    s.receipts.remove(&key);
+                } else if s.park(key, epoch, seq).is_err() {
+                    // Without room to set it aside it stays queued: retained, never lost.
+                    break;
+                }
+            }
+            s.aging.pop_front();
+            popped = true;
+        }
+        if popped {
+            s.compact();
+        }
+    }
+    /// Collect a writer's set-aside receipts that its new fence now covers.
+    fn release_parked(&self, s: &mut State, writer: [u8; 16]) {
+        let Some(floor) = self.retired_floor(&s.records, writer) else {
+            return;
+        };
+        let State {
+            receipts,
+            parked,
+            #[cfg(test)]
+            receipt_visits,
+            ..
+        } = s;
+        let Some(epochs) = parked.get_mut(&writer) else {
+            return;
+        };
+        epochs.retain(|epoch, ops| {
+            #[cfg(test)]
+            {
+                *receipt_visits += 1;
+            }
+            if *epoch > floor {
                 return true;
             }
-            let key = control::writer_key(*writer);
-            let retired = records
-                .get(&control::NAMESPACE.0)
-                .and_then(|rows| rows.get(key.as_slice()))
-                .and_then(|v| control::Writer::decode(v.expose_own(&self.owner)))
-                .is_some_and(|w| r.execution_epoch <= w.retired_through);
-            !retired
+            for &(operation, seq) in ops.iter() {
+                #[cfg(test)]
+                {
+                    *receipt_visits += 1;
+                }
+                let key = (writer, operation);
+                if receipts.get(&key).is_some_and(|r| r.seq == seq) {
+                    receipts.remove(&key);
+                }
+            }
+            false
         });
+        if epochs.is_empty() {
+            parked.remove(&writer);
+        }
+        s.compact();
+    }
+}
+impl State {
+    fn park(&mut self, key: ReceiptKey, epoch: u64, seq: u64) -> Result<(), Failure> {
+        let full = |_| Failure::Overloaded;
+        if !self.parked.contains_key(&key.0) {
+            self.parked.try_reserve(1).map_err(full)?;
+        }
+        let epochs = self.parked.entry(key.0).or_default();
+        if !epochs.contains_key(&epoch) {
+            epochs.try_reserve(1).map_err(full)?;
+        }
+        let ops = epochs.entry(epoch).or_default();
+        ops.try_reserve(1).map_err(full)?;
+        ops.push((key.1, seq));
+        Ok(())
+    }
+    /// Return the slots of collected receipts once occupancy falls to a quarter. Rebuilding is
+    /// fallible and amortized over the removals that made it worthwhile; on failure it waits.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn count_moved(&mut self, _moved: usize) {
+        #[cfg(test)]
+        {
+            self.receipt_visits += _moved as u64;
+        }
+    }
+    fn compact(&mut self) {
+        const FLOOR: usize = 64;
+        if self.receipts.capacity() > FLOOR && self.receipts.len() <= self.receipts.capacity() / 4 {
+            let mut fresh = HashMap::new();
+            if fresh.try_reserve(self.receipts.len()).is_ok() {
+                self.count_moved(self.receipts.len());
+                fresh.extend(self.receipts.drain());
+                self.receipts = fresh;
+            }
+        }
+        if self.aging.capacity() > FLOOR && self.aging.len() <= self.aging.capacity() / 4 {
+            let mut fresh = VecDeque::new();
+            if fresh.try_reserve_exact(self.aging.len()).is_ok() {
+                self.count_moved(self.aging.len());
+                fresh.extend(self.aging.drain(..));
+                self.aging = fresh;
+            }
+        }
+        if self.parked.capacity() > FLOOR && self.parked.len() <= self.parked.capacity() / 4 {
+            let mut fresh = HashMap::new();
+            if fresh.try_reserve(self.parked.len()).is_ok() {
+                self.count_moved(self.parked.len());
+                fresh.extend(self.parked.drain());
+                self.parked = fresh;
+            }
+        }
     }
 }
 fn settings(input: &[u8]) -> Result<usize, String> {
