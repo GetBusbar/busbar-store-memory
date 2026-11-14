@@ -1092,7 +1092,10 @@ fn per_commit_collection_cost_is_independent_of_retained_receipts() {
         assert!(applied(&s, &in_epoch(&s, 10_000 + op, 1, b"v")));
     }
     let young = visits(&s) - before;
-    assert!(young <= 200, "young receipts examined {young} times for 100 commits");
+    assert!(
+        young <= 200,
+        "young receipts examined {young} times for 100 commits"
+    );
     // Aged but unretired receipts are set aside once, then cost nothing per commit.
     at(&s, 2 * DAY);
     assert!(applied(&s, &in_epoch(&s, 20_000, 1, b"v")));
@@ -1101,7 +1104,10 @@ fn per_commit_collection_cost_is_independent_of_retained_receipts() {
         assert!(applied(&s, &in_epoch(&s, 20_001 + op, 1, b"v")));
     }
     let aged = visits(&s) - before;
-    assert!(aged <= 200, "aged receipts examined {aged} times for 100 commits");
+    assert!(
+        aged <= 200,
+        "aged receipts examined {aged} times for 100 commits"
+    );
 }
 
 #[test]

@@ -16,6 +16,11 @@ fn settings_schema_matches_lifecycle_shapes() {
         (r#"{"input_budget_bytes":0}"#, false),
         (r#"{"input_budget_bytes":-1}"#, false),
         (r#"{"input_budget_bytes":"1"}"#, false),
+        (r#"{"receipt_budget_bytes":1}"#, true),
+        (r#"{"input_budget_bytes":1,"receipt_budget_bytes":1}"#, true),
+        (r#"{"receipt_budget_bytes":0}"#, false),
+        (r#"{"receipt_budget_bytes":-1}"#, false),
+        (r#"{"receipt_budget_bytes":"1"}"#, false),
         (r#"{"token":null}"#, false),
         (r#"{"token":{"env":"EXAMPLE_TOKEN"}}"#, false),
         (r#"{"token":[]}"#, false),
@@ -36,7 +41,7 @@ fn settings_schema_matches_lifecycle_shapes() {
 }
 
 #[test]
-fn settings_schema_declares_only_the_native_allocation_budget() {
+fn settings_schema_declares_only_the_native_budgets() {
     let schema: serde_json::Value =
         serde_json::from_slice(include_bytes!("../settings.schema.json")).unwrap();
     assert_eq!(
@@ -45,7 +50,7 @@ fn settings_schema_declares_only_the_native_allocation_budget() {
             .unwrap()
             .keys()
             .collect::<Vec<_>>(),
-        vec!["input_budget_bytes"]
+        vec!["input_budget_bytes", "receipt_budget_bytes"]
     );
     assert_eq!(schema["additionalProperties"], false);
 }
@@ -66,7 +71,7 @@ fn lifecycle_accepts_blank_settings_and_refuses_malformed_or_non_object_values()
         (b"[1]", "got an array"),
         (
             b"{\"x\":1}",
-            "unknown setting `x` (accepted: input_budget_bytes)",
+            "unknown setting `x` (accepted: input_budget_bytes, receipt_budget_bytes)",
         ),
     ] {
         let validated = <MemoryV4 as Backend>::validate(text).unwrap_err();

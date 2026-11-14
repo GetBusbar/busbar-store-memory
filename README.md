@@ -35,6 +35,22 @@ Blank settings, `null` and `{}` use host resource admission. The optional positi
 `input_budget_bytes` setting supplies an explicit native request allocation budget;
 unknown settings are refused. No secret references are required.
 
+Commit receipts are what make a retried operation replay its original answer instead of running
+twice. A receipt is kept until it is at least 24 hours old *and* its writer's execution epoch has
+been retired; only then is it collected, and the fenced epoch can never execute that operation
+again. Collection is indexed by age and epoch, so a commit pays only for receipts that expire, not
+for those retained, and collected receipts return their memory.
+
+Because receipts cannot be evicted early without breaking that guarantee, retained receipts are
+bounded by `receipt_budget_bytes` (positive; default 536870912, 512 MiB accounted, roughly 2.4
+million receipts with short results; actual heap use runs up to about 1.6x the accounted figure
+because of table growth). When the budget is full, a new commit is refused with `Overloaded`
+before any effect, which core treats as a definite no-effect refusal. Replays of existing
+receipts and writer fence (control) commits are still admitted, because retiring an epoch is what
+frees the budget. Core normally retires a writer's epochs only at the next start, so receipts
+accumulate for the life of the process: at 1,000 commits/s the default budget fills in about 40
+minutes. Size it for your commit rate and process lifetime, or use a durable store.
+
 Ordinary startup uses the same door's configuration migration to remove the formerly ignored
 `store.settings.token` before secret resolution. The conversion never resolves or displays its
 value; repeating it changes nothing.
