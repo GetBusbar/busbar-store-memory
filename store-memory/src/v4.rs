@@ -709,7 +709,6 @@ impl State {
     }
     /// Return the slots of collected receipts once occupancy falls to a quarter. Rebuilding is
     /// fallible and amortized over the removals that made it worthwhile; on failure it waits.
-    #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn count_moved(&mut self, _moved: usize) {
         #[cfg(test)]
         {
