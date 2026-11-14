@@ -961,6 +961,145 @@ fn lifecycle_inspection_reads_actual_state_and_never_calls_nonempty_empty() {
     assert!(fresh.connect_binding(Some(&binding)).is_err());
 }
 
+/// WASTE-STORES W16 (test 10): a page holds O(page) entries, not O(namespace). The plugin forbids
+/// unsafe code, so instead of a counting allocator the scan reports the most entries it held.
+#[test]
+fn scan_page_holds_entries_bounded_by_the_page_not_the_namespace() {
+    let page = |n: u32| {
+        let s = store();
+        bootstrap(&s);
+        {
+            let mut state = s.state.lock().unwrap();
+            let records = state.records.entry(NS).or_default();
+            for i in 0..n {
+                records.insert(i.to_be_bytes().to_vec(), Secret::held(b"v".to_vec()));
+            }
+        }
+        let mut r = scan(&s);
+        r.max_items = 100;
+        let out = s.scan_now(&r).unwrap();
+        assert_eq!(out.rows.len(), 100);
+        assert_eq!(out.rows[0].0.key, 0u32.to_be_bytes().to_vec());
+        assert_eq!(out.rows[99].0.key, 99u32.to_be_bytes().to_vec());
+        assert_eq!(out.next, Some(99u32.to_be_bytes().to_vec()));
+        SCAN_HELD.with(std::cell::Cell::get)
+    };
+    let small = page(10_000);
+    let large = page(100_000);
+    assert!(
+        small <= 101 && large <= 101,
+        "a 100-row page held {small} entries over 10k keys and {large} over 100k keys"
+    );
+}
+
+#[test]
+fn bounded_page_selection_matches_a_full_sort_on_every_page() {
+    let s = store();
+    bootstrap(&s);
+    // Insert in an order unrelated to key order so the table order is arbitrary.
+    let keys: Vec<Vec<u8>> = (0..97u16)
+        .map(|n| (n.wrapping_mul(37) % 97).to_be_bytes().to_vec())
+        .collect();
+    let mutations = keys.iter().map(|k| put(k, &k[..])).collect();
+    s.commit_now(&prepared(candidate(&s, 2, mutations)))
+        .unwrap();
+    let mut expected = keys.clone();
+    expected.sort();
+    for max_items in [1, 2, 5, 96, 97, 98, usize::MAX] {
+        let mut r = scan(&s);
+        r.max_items = max_items;
+        let mut seen = vec![];
+        loop {
+            let p = s.scan_now(&r).unwrap();
+            assert!(!p.rows.is_empty() && p.rows.len() <= max_items);
+            seen.extend(p.rows.iter().map(|(a, _)| a.key.clone()));
+            match p.next {
+                Some(next) => {
+                    assert_eq!(Some(&next), seen.last());
+                    r.after = Some(next);
+                    r.generation = Some(p.generation);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen, expected, "max_items {max_items}");
+    }
+    // The byte budget still ends a page at the first row that does not fit.
+    let mut r = scan(&s);
+    r.max_items = 10;
+    r.max_bytes = 4 * 3;
+    let p = s.scan_now(&r).unwrap();
+    assert_eq!(p.rows.len(), 3);
+    assert_eq!(p.next, Some(expected[2].clone()));
+}
+
+#[test]
+fn overwrites_with_and_without_removals_publish_every_put() {
+    let s = store();
+    bootstrap(&s);
+    s.commit_now(&prepared(candidate(
+        &s,
+        2,
+        vec![put(b"a", b"1"), put(b"b", b"1"), put(b"c", b"1")],
+    )))
+    .unwrap();
+    // Overwrites of present keys with no removal reuse the table's keys.
+    s.commit_now(&prepared(candidate(
+        &s,
+        3,
+        vec![put(b"a", b"2"), put(b"new", b"n")],
+    )))
+    .unwrap();
+    assert_eq!(get(&s, b"a"), Some(b"2".to_vec()));
+    assert_eq!(get(&s, b"new"), Some(b"n".to_vec()));
+    // With a removal in the candidate, overwrites of present keys still publish.
+    s.commit_now(&prepared(candidate(
+        &s,
+        4,
+        vec![
+            Mutation::Delete(address(b"c")),
+            put(b"b", b"again"),
+            put(b"a", b"kept"),
+        ],
+    )))
+    .unwrap();
+    assert_eq!(get(&s, b"b"), Some(b"again".to_vec()));
+    assert_eq!(get(&s, b"a"), Some(b"kept".to_vec()));
+    assert_eq!(get(&s, b"c"), None);
+    assert_eq!(get(&s, b"new"), Some(b"n".to_vec()));
+    assert_eq!(s.scan_now(&scan(&s)).unwrap().generation, 3);
+}
+
+#[test]
+fn skipped_collection_never_keeps_a_collectable_receipt() {
+    let s = store();
+    s.guard().unwrap().elapsed = Some(Duration::ZERO);
+    bootstrap(&s);
+    let original = prepared(candidate(&s, 2, vec![put(b"a", b"v")]));
+    s.commit_now(&original).unwrap();
+    // Old but unretired: data commits past retention keep every receipt.
+    s.guard().unwrap().elapsed = Some(Duration::from_secs(90000));
+    s.commit_now(&prepared(candidate(&s, 3, vec![put(b"a", b"w")])))
+        .unwrap();
+    assert!(s
+        .guard()
+        .unwrap()
+        .receipts
+        .contains_key(&(WRITER, 2u128.to_le_bytes())));
+    // Retirement is a control change, so the next pass collects the old receipts.
+    replace_writer(
+        &s,
+        4,
+        control::Writer {
+            retired_through: 1,
+            admitted_through: 1,
+        },
+    );
+    let state = s.guard().unwrap();
+    assert!(!state.receipts.contains_key(&(WRITER, 2u128.to_le_bytes())));
+    assert!(state.receipts.contains_key(&(WRITER, 4u128.to_le_bytes())));
+}
+
 const DAY: u64 = 86_400;
 fn at(s: &MemoryV4, secs: u64) {
     s.guard().unwrap().elapsed = Some(Duration::from_secs(secs));

@@ -25,6 +25,8 @@ busbar-contract = { workspace = true }
 serde_json = { workspace = true }
 zeroize = { workspace = true }
 getrandom = { workspace = true }
+# Inline per-commit staging, so a small candidate stages its effects without a heap allocation.
+smallvec = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
