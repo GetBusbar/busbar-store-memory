@@ -320,18 +320,12 @@ impl MemoryV4 {
             });
         }
         let _ = s;
-        // The backend is its own clock authority: this is the one wall-clock read per observation.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the backend is the dataset's own clock authority, so this single wall-clock read is the seam"
-        )]
-        let unix_seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Failure::Unavailable)?
-            .as_secs();
         Ok(ClockObservation {
             authority: self.info.clock_authority,
-            unix_seconds,
+            unix_seconds: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Failure::Unavailable)?
+                .as_secs(),
         })
     }
     fn elapsed(&self, s: &State) -> Duration {
@@ -340,12 +334,7 @@ impl MemoryV4 {
             return elapsed;
         }
         let _ = s;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the backend is the dataset's own monotonic clock authority, so this single read is the seam"
-        )]
-        let age = self.started.elapsed();
-        age
+        self.started.elapsed()
     }
     fn dataset(&self, id: DatasetId) -> Result<(), Failure> {
         if id == self.info.dataset {
@@ -875,10 +864,6 @@ fn settings(input: &[u8]) -> Result<usize, String> {
         format!("invalid memory plugin config: expected a JSON object, got {got}")
     })?;
     if let Some(key) = map.keys().find(|key| key.as_str() != "input_budget_bytes") {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the refusal text is built only on an unknown setting"
-        )]
         return Err(format!(
             "invalid memory plugin config: unknown setting `{key}` (accepted: input_budget_bytes)"
         ));
@@ -895,10 +880,6 @@ fn settings(input: &[u8]) -> Result<usize, String> {
 fn identity() -> Result<[u8; 16], String> {
     loop {
         let mut id = [0; 16];
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: identities are drawn once when the store opens"
-        )]
         getrandom::fill(&mut id).map_err(|_| "OS entropy unavailable")?;
         if id != [0; 16] {
             return Ok(id);
@@ -921,11 +902,6 @@ impl Backend for MemoryV4 {
         _: &[&[u8]],
         _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the monotonic origin is read once when the store opens"
-        )]
-        let started = Instant::now();
         Ok(Self {
             owner: Own::here(),
             budget: settings(input)?,
@@ -936,7 +912,7 @@ impl Backend for MemoryV4 {
                 physical_version: 1,
                 durability: Durability::Ephemeral,
             },
-            started,
+            started: Instant::now(),
             state: Mutex::new(State::default()),
         })
     }
