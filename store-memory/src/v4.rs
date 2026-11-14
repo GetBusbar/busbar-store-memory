@@ -432,9 +432,8 @@ impl MemoryV4 {
             }
         }
         let fresh = s.records.is_empty()
-            && s.slots.is_empty()
-            && control::initialization(c, self.info.dataset);
-        // Step 4: fence. A missing root or writer row is not admitted; nothing is written.
+            && s.receipts.is_empty()
+            && control::initialization(p, self.info.dataset);
         if !fresh {
             let Some(root) = s.get(control::NAMESPACE.0, control::DATASET_KEY) else {
                 return answer(Decision::Fenced);
