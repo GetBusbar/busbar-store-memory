@@ -106,6 +106,11 @@ pub(crate) struct MemoryV4 {
     started: Instant,
     state: Mutex<State>,
 }
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the most candidate entries the last scan on this thread held at once.
+    static SCAN_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(|_| Failure::Overloaded)?;
@@ -392,6 +397,8 @@ impl MemoryV4 {
                 }
             }
         }
+        #[cfg(test)]
+        SCAN_HELD.with(|held| held.set(heap.capacity()));
         // Ascending, in the heap's own buffer.
         let matches = heap.into_sorted_vec();
         let mut rows = reserve(matches.len().min(r.max_items))?;

@@ -961,6 +961,37 @@ fn lifecycle_inspection_reads_actual_state_and_never_calls_nonempty_empty() {
     assert!(fresh.connect_binding(Some(&binding)).is_err());
 }
 
+/// WASTE-STORES W16 (test 10): a page holds O(page) entries, not O(namespace). The plugin forbids
+/// unsafe code, so instead of a counting allocator the scan reports the most entries it held.
+#[test]
+fn scan_page_holds_entries_bounded_by_the_page_not_the_namespace() {
+    let page = |n: u32| {
+        let s = store();
+        bootstrap(&s);
+        {
+            let mut state = s.state.lock().unwrap();
+            let records = state.records.entry(NS).or_default();
+            for i in 0..n {
+                records.insert(i.to_be_bytes().to_vec(), Secret::held(b"v".to_vec()));
+            }
+        }
+        let mut r = scan(&s);
+        r.max_items = 100;
+        let out = s.scan_now(&r).unwrap();
+        assert_eq!(out.rows.len(), 100);
+        assert_eq!(out.rows[0].0.key, 0u32.to_be_bytes().to_vec());
+        assert_eq!(out.rows[99].0.key, 99u32.to_be_bytes().to_vec());
+        assert_eq!(out.next, Some(99u32.to_be_bytes().to_vec()));
+        SCAN_HELD.with(std::cell::Cell::get)
+    };
+    let small = page(10_000);
+    let large = page(100_000);
+    assert!(
+        small <= 101 && large <= 101,
+        "a 100-row page held {small} entries over 10k keys and {large} over 100k keys"
+    );
+}
+
 #[test]
 fn bounded_page_selection_matches_a_full_sort_on_every_page() {
     let s = store();
