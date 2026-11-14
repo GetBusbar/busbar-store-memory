@@ -8,11 +8,6 @@
       "type": "integer",
       "minimum": 1,
       "description": "Explicit native request allocation budget; omitted uses host admission."
-    },
-    "receipt_budget_bytes": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "Bound on accounted retained commit-receipt bytes (default 536870912, 512 MiB). When full, new commits are refused as Overloaded before any effect; receipts are never evicted early."
     }
   }
 }

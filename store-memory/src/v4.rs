@@ -27,8 +27,6 @@ type NamespaceRecords = HashMap<Vec<u8>, Value>;
 type ReceiptKey = ([u8; 16], [u8; 16]);
 /// Minimum receipt age before collection, in this process's monotonic time.
 const RETENTION: Duration = Duration::from_secs(86400);
-/// Default bound on retained receipt bytes when `receipt_budget_bytes` is omitted.
-const DEFAULT_RECEIPT_BUDGET: usize = 512 << 20;
 struct Receipt {
     fingerprint: [u8; 32],
     result: Value,
@@ -46,14 +44,6 @@ struct Aging {
 }
 /// Aged receipts whose execution epoch was not yet fenced: writer -> epoch -> (operation, seq).
 type Parked = HashMap<[u8; 16], HashMap<u64, Vec<([u8; 16], u64)>>>;
-/// Accounted bytes of one retained receipt: its index slot, queue entry and result bytes.
-fn receipt_cost(result_len: usize) -> usize {
-    const FIXED: usize = std::mem::size_of::<ReceiptKey>()
-        + std::mem::size_of::<Receipt>()
-        + std::mem::size_of::<Aging>()
-        + 16;
-    FIXED.saturating_add(result_len)
-}
 #[derive(Default)]
 struct State {
     records: HashMap<[u8; 16], NamespaceRecords>,
@@ -63,14 +53,12 @@ struct State {
     aging: VecDeque<Aging>,
     /// Old enough to collect but still replayable because their epoch is not retired.
     parked: Parked,
-    /// Accounted bytes of every retained receipt, bounded by the receipt budget.
-    receipt_bytes: usize,
     next_seq: u64,
     #[cfg(test)]
     now: Option<u64>,
     #[cfg(test)]
     elapsed: Option<Duration>,
-    /// Receipts examined by collection, to prove its per-commit cost.
+    /// Receipt entries examined or moved by collection, release and compaction.
     #[cfg(test)]
     receipt_visits: u64,
 }
@@ -79,7 +67,6 @@ pub(crate) struct MemoryV4 {
     owner: Own,
     info: BackendInfo,
     budget: usize,
-    receipt_budget: usize,
     started: Instant,
     state: Mutex<State>,
 }
@@ -481,15 +468,6 @@ impl MemoryV4 {
                 )?;
             }
         }
-        // A full receipt budget refuses new work before any effect; live receipts are never
-        // evicted. Fence commits stay admitted: retiring an epoch is what frees the budget.
-        let cost = receipt_cost(c.result.expose_own(&self.owner).len());
-        if !touches_control && s.receipt_bytes.saturating_add(cost) > self.receipt_budget {
-            self.collect_receipts(&mut s);
-            if s.receipt_bytes.saturating_add(cost) > self.receipt_budget {
-                return Err(Failure::Overloaded);
-            }
-        }
         // Everything that can allocate/fail is staged before the first effect.
         let mut effects = reserve(c.mutations.len())?;
         let mut namespaces = reserve(c.mutations.len())?;
@@ -616,7 +594,6 @@ impl MemoryV4 {
             seq: receipt.seq,
         });
         s.next_seq = s.next_seq.wrapping_add(1);
-        s.receipt_bytes = s.receipt_bytes.saturating_add(cost);
         s.receipts.insert(receipt_key, receipt);
         for writer in fenced {
             self.release_parked(&mut s, writer);
@@ -661,7 +638,7 @@ impl MemoryV4 {
                     .retired_floor(&s.records, key.0)
                     .is_some_and(|floor| epoch <= floor)
                 {
-                    s.remove_receipt(&key, &self.owner);
+                    s.receipts.remove(&key);
                 } else if s.park(key, epoch, seq).is_err() {
                     // Without room to set it aside it stays queued: retained, never lost.
                     break;
@@ -682,23 +659,29 @@ impl MemoryV4 {
         let State {
             receipts,
             parked,
-            receipt_bytes,
+            #[cfg(test)]
+            receipt_visits,
             ..
         } = s;
         let Some(epochs) = parked.get_mut(&writer) else {
             return;
         };
         epochs.retain(|epoch, ops| {
+            #[cfg(test)]
+            {
+                *receipt_visits += 1;
+            }
             if *epoch > floor {
                 return true;
             }
             for &(operation, seq) in ops.iter() {
+                #[cfg(test)]
+                {
+                    *receipt_visits += 1;
+                }
                 let key = (writer, operation);
                 if receipts.get(&key).is_some_and(|r| r.seq == seq) {
-                    if let Some(r) = receipts.remove(&key) {
-                        *receipt_bytes = receipt_bytes
-                            .saturating_sub(receipt_cost(r.result.expose_own(&self.owner).len()));
-                    }
+                    receipts.remove(&key);
                 }
             }
             false
@@ -710,12 +693,6 @@ impl MemoryV4 {
     }
 }
 impl State {
-    fn remove_receipt(&mut self, key: &ReceiptKey, own: &Own) {
-        if let Some(r) = self.receipts.remove(key) {
-            let len = r.result.expose_own(own).len();
-            self.receipt_bytes = self.receipt_bytes.saturating_sub(receipt_cost(len));
-        }
-    }
     fn park(&mut self, key: ReceiptKey, epoch: u64, seq: u64) -> Result<(), Failure> {
         let full = |_| Failure::Overloaded;
         if !self.parked.contains_key(&key.0) {
@@ -732,11 +709,19 @@ impl State {
     }
     /// Return the slots of collected receipts once occupancy falls to a quarter. Rebuilding is
     /// fallible and amortized over the removals that made it worthwhile; on failure it waits.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn count_moved(&mut self, _moved: usize) {
+        #[cfg(test)]
+        {
+            self.receipt_visits += _moved as u64;
+        }
+    }
     fn compact(&mut self) {
         const FLOOR: usize = 64;
         if self.receipts.capacity() > FLOOR && self.receipts.len() <= self.receipts.capacity() / 4 {
             let mut fresh = HashMap::new();
             if fresh.try_reserve(self.receipts.len()).is_ok() {
+                self.count_moved(self.receipts.len());
                 fresh.extend(self.receipts.drain());
                 self.receipts = fresh;
             }
@@ -744,6 +729,7 @@ impl State {
         if self.aging.capacity() > FLOOR && self.aging.len() <= self.aging.capacity() / 4 {
             let mut fresh = VecDeque::new();
             if fresh.try_reserve_exact(self.aging.len()).is_ok() {
+                self.count_moved(self.aging.len());
                 fresh.extend(self.aging.drain(..));
                 self.aging = fresh;
             }
@@ -751,43 +737,21 @@ impl State {
         if self.parked.capacity() > FLOOR && self.parked.len() <= self.parked.capacity() / 4 {
             let mut fresh = HashMap::new();
             if fresh.try_reserve(self.parked.len()).is_ok() {
+                self.count_moved(self.parked.len());
                 fresh.extend(self.parked.drain());
                 self.parked = fresh;
             }
         }
     }
 }
-/// Native allocation budget and retained-receipt budget, in bytes.
-struct Settings {
-    input: usize,
-    receipts: usize,
-}
-fn positive(
-    map: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    default: usize,
-) -> Result<usize, String> {
-    match map.get(key) {
-        None => Ok(default),
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n > 0)
-            .ok_or_else(|| format!("{key} must be a positive usize")),
-    }
-}
-fn settings(input: &[u8]) -> Result<Settings, String> {
-    let defaults = Settings {
-        input: usize::MAX,
-        receipts: DEFAULT_RECEIPT_BUDGET,
-    };
+fn settings(input: &[u8]) -> Result<usize, String> {
     if input.trim_ascii().is_empty() {
-        return Ok(defaults);
+        return Ok(usize::MAX);
     }
     let value: serde_json::Value =
         serde_json::from_slice(input).map_err(|e| format!("invalid memory plugin config: {e}"))?;
     if value.is_null() {
-        return Ok(defaults);
+        return Ok(usize::MAX);
     }
     let map = value.as_object().ok_or_else(|| {
         let got = match &value {
@@ -798,18 +762,19 @@ fn settings(input: &[u8]) -> Result<Settings, String> {
         };
         format!("invalid memory plugin config: expected a JSON object, got {got}")
     })?;
-    if let Some(key) = map
-        .keys()
-        .find(|key| !matches!(key.as_str(), "input_budget_bytes" | "receipt_budget_bytes"))
-    {
+    if let Some(key) = map.keys().find(|key| key.as_str() != "input_budget_bytes") {
         return Err(format!(
-            "invalid memory plugin config: unknown setting `{key}` (accepted: input_budget_bytes, receipt_budget_bytes)"
+            "invalid memory plugin config: unknown setting `{key}` (accepted: input_budget_bytes)"
         ));
     }
-    Ok(Settings {
-        input: positive(map, "input_budget_bytes", defaults.input)?,
-        receipts: positive(map, "receipt_budget_bytes", defaults.receipts)?,
-    })
+    match map.get("input_budget_bytes") {
+        None => Ok(usize::MAX),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| "input_budget_bytes must be a positive usize".into()),
+    }
 }
 fn identity() -> Result<[u8; 16], String> {
     loop {
@@ -836,11 +801,9 @@ impl Backend for MemoryV4 {
         _: &[&[u8]],
         _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
-        let settings = settings(input)?;
         Ok(Self {
             owner: Own::here(),
-            budget: settings.input,
-            receipt_budget: settings.receipts,
+            budget: settings(input)?,
             info: BackendInfo {
                 dataset: DatasetId(identity()?),
                 atomic_domain: identity()?,

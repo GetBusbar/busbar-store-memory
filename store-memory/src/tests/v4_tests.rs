@@ -1136,48 +1136,69 @@ fn expired_receipts_release_their_memory() {
     assert!(slots <= 64, "expired receipts still hold {slots} slots");
 }
 
-/// A full receipt budget refuses new work before any effect; it never evicts a live receipt.
-/// Fence (control) commits stay admitted so retirement can still free the budget.
+/// Collection stays amortized O(1) per commit when expiry, fence release and compaction run
+/// against a large live set: none of them may revisit what is retained.
 #[test]
-fn receipt_budget_refuses_new_work_before_any_effect_and_never_evicts() {
-    let s = MemoryV4::open(br#"{"receipt_budget_bytes":4096}"#, &[], None).unwrap();
-    s.guard().unwrap().now = Some(100);
+fn release_and_compaction_cost_is_independent_of_retained_receipts() {
+    let s = store();
     at(&s, 0);
     bootstrap(&s);
-    let mut accepted = Vec::new();
-    let mut op = 2u128;
-    let refused = loop {
-        assert!(op < 1_000, "the receipt budget never refused");
-        let p = in_epoch(&s, op, 1, &op.to_le_bytes());
-        match s.commit_now(&p) {
-            Ok(c) => {
-                assert!(matches!(c.decision, Decision::Applied(_)));
-                accepted.push(p);
-            }
-            Err(failure) => {
-                assert_eq!(failure, Failure::Overloaded);
-                break op;
-            }
-        }
-        op += 1;
-    };
-    assert!(accepted.len() > 1);
-    assert!(!held(&s, refused));
-    assert_eq!(get(&s, b"k"), Some((refused - 1).to_le_bytes().to_vec()));
-    for p in &accepted {
-        assert!(applied(&s, p));
-    }
     fence(
         &s,
-        5_000,
+        2,
         1,
+        control::Writer {
+            retired_through: 0,
+            admitted_through: 2,
+        },
+    );
+    // 5,000 epoch-1 receipts published one second apart, then epoch 1 is retired.
+    for i in 0..5_000u64 {
+        at(&s, i);
+        assert!(applied(&s, &in_epoch(&s, 100 + u128::from(i), 1, b"v")));
+    }
+    at(&s, 5_000);
+    fence(
+        &s,
+        3,
+        2,
         control::Writer {
             retired_through: 1,
             admitted_through: 2,
         },
     );
-    at(&s, DAY);
-    assert!(applied(&s, &in_epoch(&s, 5_001, 2, b"after")));
-    assert!(!held(&s, 2));
-    assert_eq!(get(&s, b"k"), Some(b"after".to_vec()));
+    // Each later commit expires about one old receipt while ~5,000 stay live.
+    let before = visits(&s);
+    for j in 0..2_000u64 {
+        at(&s, DAY + j);
+        assert!(applied(&s, &in_epoch(&s, 10_000 + u128::from(j), 2, b"v")));
+    }
+    let churn = visits(&s) - before;
+    assert!(
+        churn <= 4 * 2_000,
+        "expiry and compaction examined {churn} entries for 2,000 commits"
+    );
+    assert!(s.guard().unwrap().receipts.len() >= 4_000);
+    // Thousands of aged epoch-2 receipts parked; fence commits that do not retire epoch 2 must
+    // not walk them.
+    at(&s, 3 * DAY);
+    assert!(applied(&s, &in_epoch(&s, 20_000, 2, b"v")));
+    assert!(s.guard().unwrap().parked.values().flatten().count() > 0);
+    let before = visits(&s);
+    for k in 0..50u64 {
+        fence(
+            &s,
+            30_000 + u128::from(k),
+            2,
+            control::Writer {
+                retired_through: 1,
+                admitted_through: 3 + k,
+            },
+        );
+    }
+    let release = visits(&s) - before;
+    assert!(
+        release <= 4 * 50,
+        "fence release examined {release} entries for 50 fence commits"
+    );
 }
