@@ -108,7 +108,10 @@ fn linked_and_dropped_primitives_preserve_replay_empty_values_ranges_and_cursor_
             let store = support::open(dropped).await;
             let info = store.info();
             assert_eq!(info.durability, Durability::Ephemeral);
-            assert_eq!(info.physical_version, 1);
+            assert_eq!(
+                info.physical_version,
+                busbar_contract::abi::sdk::store::v4::slot::PHYSICAL_VERSION
+            );
             assert_ne!(info.dataset.0, [0; 16]);
             assert_ne!(info.clock_authority, [0; 16]);
             assert_ne!(info.atomic_domain, [0; 16]);
@@ -138,7 +141,7 @@ fn linked_and_dropped_primitives_preserve_replay_empty_values_ranges_and_cursor_
             let fingerprint = candidate.fingerprint();
             for original in [candidate.clone(), candidate.clone()] {
                 assert!(
-                    matches!(store.commit_for_test(original).await.unwrap(),Decision::Applied(result) if result==Secret::new(b"applied".to_vec()))
+                    matches!(store.commit_for_test(original).await.unwrap(),Decision::Applied(result) if result.0.is_empty())
                 );
             }
             assert_eq!(candidate.fingerprint(), fingerprint);
@@ -276,8 +279,10 @@ fn linked_and_dropped_preopen_inspection_adopts_the_retained_empty_session() {
     });
 }
 
-/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
-/// the loaded backend directly commits with the dev-only test key.
+/// Core's `PersistenceBackend::commit` takes a `CommitKey`: a test that drives the loaded backend
+/// directly keys each operation to its own slot (seq 1) with the test-only `SlotSeal`, so a resend
+/// of the same op replays and another body at that op is OPID_CONFLICT; a candidate that proves
+/// itself single-shot travels self-fenced.
 trait CommitForTest {
     fn commit_for_test(
         &self,
@@ -290,9 +295,19 @@ impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest
         &self,
         candidate: busbar_contract::persistence::PreparedCandidate,
     ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
-        self.commit(
-            candidate,
-            busbar_contract::persistence::CommitKey::for_tests(),
-        )
+        let key = match SelfFenced::check(&candidate) {
+            Ok(proof) => CommitKey::self_fenced(&proof),
+            Err(_) => {
+                let op = candidate.candidate().id.operation;
+                let slot = u32::from(u16::from_le_bytes([op[0], op[1]]));
+                CommitKey::slotted(
+                    slot,
+                    1,
+                    &busbar_contract::caps::SlotSeal::acquire_for_tests(),
+                )
+                .expect("valid test slot")
+            }
+        };
+        self.commit(candidate, key)
     }
 }

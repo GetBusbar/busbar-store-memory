@@ -591,7 +591,11 @@ fn primitive_trait_entrypoints_and_normal_door_are_live() {
         }))
     ));
     assert!(matches!(
-        s.commit(&mut op, &prepared(initialization(&s))),
+        s.commit(
+            &mut op,
+            &prepared(initialization(&s)),
+            CommitSlot::decode(SLOT_SELF_FENCED, 0).expect("self-fenced slot"),
+        ),
         Step::Ready(Ok(Committed {
             decision: Decision::Applied(_),
             ..
