@@ -960,3 +960,384 @@ fn lifecycle_inspection_reads_actual_state_and_never_calls_nonempty_empty() {
         .insert(lifecycle::ADMISSION_KEY.to_vec(), Secret::held(vec![9]));
     assert!(fresh.connect_binding(Some(&binding)).is_err());
 }
+
+/// WASTE-STORES W16 (test 10): a page holds O(page) entries, not O(namespace). The plugin forbids
+/// unsafe code, so instead of a counting allocator the scan reports the most entries it held.
+#[test]
+fn scan_page_holds_entries_bounded_by_the_page_not_the_namespace() {
+    let page = |n: u32| {
+        let s = store();
+        bootstrap(&s);
+        {
+            let mut state = s.state.lock().unwrap();
+            let records = state.records.entry(NS).or_default();
+            for i in 0..n {
+                records.insert(i.to_be_bytes().to_vec(), Secret::held(b"v".to_vec()));
+            }
+        }
+        let mut r = scan(&s);
+        r.max_items = 100;
+        let out = s.scan_now(&r).unwrap();
+        assert_eq!(out.rows.len(), 100);
+        assert_eq!(out.rows[0].0.key, 0u32.to_be_bytes().to_vec());
+        assert_eq!(out.rows[99].0.key, 99u32.to_be_bytes().to_vec());
+        assert_eq!(out.next, Some(99u32.to_be_bytes().to_vec()));
+        SCAN_HELD.with(std::cell::Cell::get)
+    };
+    let small = page(10_000);
+    let large = page(100_000);
+    assert!(
+        small <= 101 && large <= 101,
+        "a 100-row page held {small} entries over 10k keys and {large} over 100k keys"
+    );
+}
+
+#[test]
+fn bounded_page_selection_matches_a_full_sort_on_every_page() {
+    let s = store();
+    bootstrap(&s);
+    // Insert in an order unrelated to key order so the table order is arbitrary.
+    let keys: Vec<Vec<u8>> = (0..97u16)
+        .map(|n| (n.wrapping_mul(37) % 97).to_be_bytes().to_vec())
+        .collect();
+    let mutations = keys.iter().map(|k| put(k, &k[..])).collect();
+    s.commit_now(&prepared(candidate(&s, 2, mutations)))
+        .unwrap();
+    let mut expected = keys.clone();
+    expected.sort();
+    for max_items in [1, 2, 5, 96, 97, 98, usize::MAX] {
+        let mut r = scan(&s);
+        r.max_items = max_items;
+        let mut seen = vec![];
+        loop {
+            let p = s.scan_now(&r).unwrap();
+            assert!(!p.rows.is_empty() && p.rows.len() <= max_items);
+            seen.extend(p.rows.iter().map(|(a, _)| a.key.clone()));
+            match p.next {
+                Some(next) => {
+                    assert_eq!(Some(&next), seen.last());
+                    r.after = Some(next);
+                    r.generation = Some(p.generation);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen, expected, "max_items {max_items}");
+    }
+    // The byte budget still ends a page at the first row that does not fit.
+    let mut r = scan(&s);
+    r.max_items = 10;
+    r.max_bytes = 4 * 3;
+    let p = s.scan_now(&r).unwrap();
+    assert_eq!(p.rows.len(), 3);
+    assert_eq!(p.next, Some(expected[2].clone()));
+}
+
+#[test]
+fn overwrites_with_and_without_removals_publish_every_put() {
+    let s = store();
+    bootstrap(&s);
+    s.commit_now(&prepared(candidate(
+        &s,
+        2,
+        vec![put(b"a", b"1"), put(b"b", b"1"), put(b"c", b"1")],
+    )))
+    .unwrap();
+    // Overwrites of present keys with no removal reuse the table's keys.
+    s.commit_now(&prepared(candidate(
+        &s,
+        3,
+        vec![put(b"a", b"2"), put(b"new", b"n")],
+    )))
+    .unwrap();
+    assert_eq!(get(&s, b"a"), Some(b"2".to_vec()));
+    assert_eq!(get(&s, b"new"), Some(b"n".to_vec()));
+    // With a removal in the candidate, overwrites of present keys still publish.
+    s.commit_now(&prepared(candidate(
+        &s,
+        4,
+        vec![
+            Mutation::Delete(address(b"c")),
+            put(b"b", b"again"),
+            put(b"a", b"kept"),
+        ],
+    )))
+    .unwrap();
+    assert_eq!(get(&s, b"b"), Some(b"again".to_vec()));
+    assert_eq!(get(&s, b"a"), Some(b"kept".to_vec()));
+    assert_eq!(get(&s, b"c"), None);
+    assert_eq!(get(&s, b"new"), Some(b"n".to_vec()));
+    assert_eq!(s.scan_now(&scan(&s)).unwrap().generation, 3);
+}
+
+#[test]
+fn skipped_collection_never_keeps_a_collectable_receipt() {
+    let s = store();
+    s.guard().unwrap().elapsed = Some(Duration::ZERO);
+    bootstrap(&s);
+    let original = prepared(candidate(&s, 2, vec![put(b"a", b"v")]));
+    s.commit_now(&original).unwrap();
+    // Old but unretired: data commits past retention keep every receipt.
+    s.guard().unwrap().elapsed = Some(Duration::from_secs(90000));
+    s.commit_now(&prepared(candidate(&s, 3, vec![put(b"a", b"w")])))
+        .unwrap();
+    assert!(s
+        .guard()
+        .unwrap()
+        .receipts
+        .contains_key(&(WRITER, 2u128.to_le_bytes())));
+    // Retirement is a control change, so the next pass collects the old receipts.
+    replace_writer(
+        &s,
+        4,
+        control::Writer {
+            retired_through: 1,
+            admitted_through: 1,
+        },
+    );
+    let state = s.guard().unwrap();
+    assert!(!state.receipts.contains_key(&(WRITER, 2u128.to_le_bytes())));
+    assert!(state.receipts.contains_key(&(WRITER, 4u128.to_le_bytes())));
+}
+
+const DAY: u64 = 86_400;
+fn at(s: &MemoryV4, secs: u64) {
+    s.guard().unwrap().elapsed = Some(Duration::from_secs(secs));
+}
+fn applied(s: &MemoryV4, p: &PreparedCandidate<Own>) -> bool {
+    matches!(s.commit_now(p).unwrap().decision, Decision::Applied(_))
+}
+fn in_epoch(s: &MemoryV4, op: u128, epoch: u64, value: &[u8]) -> PreparedCandidate<Own> {
+    let mut c = candidate(s, op, vec![put(b"k", value)]);
+    c.id.execution_epoch = epoch;
+    prepared(c)
+}
+/// Replace this writer's fence from a commit in `epoch`; returns the applied candidate.
+fn fence(s: &MemoryV4, op: u128, epoch: u64, next: control::Writer) -> PreparedCandidate<Own> {
+    let at = Address {
+        namespace: control::NAMESPACE.0,
+        key: control::writer_key(WRITER).to_vec(),
+    };
+    let prior = s
+        .guard()
+        .unwrap()
+        .get(at.namespace, &at.key)
+        .unwrap()
+        .expose_own(&s.owner)
+        .clone();
+    let mut c = candidate(
+        s,
+        op,
+        vec![Mutation::Put {
+            address: at.clone(),
+            value: Secret::held(next.encode().unwrap().to_vec()),
+        }],
+    );
+    c.id.execution_epoch = epoch;
+    c.predicates.push(Predicate {
+        address: at,
+        expected: ExpectedValue::Exact(Secret::held(prior)),
+    });
+    let p = prepared(c);
+    assert!(applied(s, &p));
+    p
+}
+fn held(s: &MemoryV4, op: u128) -> bool {
+    s.guard()
+        .unwrap()
+        .receipts
+        .contains_key(&(WRITER, op.to_le_bytes()))
+}
+fn visits(s: &MemoryV4) -> u64 {
+    s.guard().unwrap().receipt_visits
+}
+
+/// The property the collection pass protects: a receipt replays its original answer until it is
+/// both a full day old and its execution epoch is fenced; only then may it go, and an operation
+/// whose receipt went can never execute again.
+#[test]
+fn receipts_replay_until_aged_and_retired_and_collected_work_never_reexecutes() {
+    let s = store();
+    at(&s, 0);
+    bootstrap(&s);
+    let original = in_epoch(&s, 2, 1, b"first");
+    assert!(applied(&s, &original));
+    fence(
+        &s,
+        3,
+        1,
+        control::Writer {
+            retired_through: 0,
+            admitted_through: 2,
+        },
+    );
+    // Two days old but still unretired: many commits later it must still replay, not re-run.
+    at(&s, 2 * DAY);
+    let later = in_epoch(&s, 10, 1, b"later");
+    assert!(applied(&s, &later));
+    for op in 11..40 {
+        assert!(applied(&s, &in_epoch(&s, op, 1, b"later")));
+    }
+    assert!(held(&s, 2));
+    assert!(applied(&s, &original));
+    assert_eq!(get(&s, b"k"), Some(b"later".to_vec()));
+    assert!(matches!(
+        s.commit_now(&in_epoch(&s, 2, 1, b"changed"))
+            .unwrap()
+            .decision,
+        Decision::OpIdConflict
+    ));
+    // Retiring epoch 1 makes the aged receipts collectible in that same commit.
+    fence(
+        &s,
+        50,
+        2,
+        control::Writer {
+            retired_through: 1,
+            admitted_through: 2,
+        },
+    );
+    assert!(!held(&s, 2) && !held(&s, 3));
+    assert!(matches!(
+        s.commit_now(&original).unwrap().decision,
+        Decision::ExpiredUnknown
+    ));
+    assert_eq!(get(&s, b"k"), Some(b"later".to_vec()));
+    // Retired but younger than a day: still replays; at exactly a day it is gone.
+    at(&s, 3 * DAY - 1);
+    assert!(applied(&s, &in_epoch(&s, 60, 2, b"e2")));
+    assert!(held(&s, 10));
+    assert!(applied(&s, &later));
+    at(&s, 3 * DAY);
+    assert!(applied(&s, &in_epoch(&s, 61, 2, b"e2b")));
+    assert!(!held(&s, 10));
+    assert!(matches!(
+        s.commit_now(&later).unwrap().decision,
+        Decision::ExpiredUnknown
+    ));
+    assert_eq!(get(&s, b"k"), Some(b"e2b".to_vec()));
+}
+
+#[test]
+fn per_commit_collection_cost_is_independent_of_retained_receipts() {
+    let s = store();
+    at(&s, 0);
+    bootstrap(&s);
+    for op in 0..5_000 {
+        assert!(applied(&s, &in_epoch(&s, 100 + op, 1, b"v")));
+    }
+    let before = visits(&s);
+    for op in 0..100 {
+        assert!(applied(&s, &in_epoch(&s, 10_000 + op, 1, b"v")));
+    }
+    let young = visits(&s) - before;
+    assert!(
+        young <= 200,
+        "young receipts examined {young} times for 100 commits"
+    );
+    // Aged but unretired receipts are set aside once, then cost nothing per commit.
+    at(&s, 2 * DAY);
+    assert!(applied(&s, &in_epoch(&s, 20_000, 1, b"v")));
+    let before = visits(&s);
+    for op in 0..100 {
+        assert!(applied(&s, &in_epoch(&s, 20_001 + op, 1, b"v")));
+    }
+    let aged = visits(&s) - before;
+    assert!(
+        aged <= 200,
+        "aged receipts examined {aged} times for 100 commits"
+    );
+}
+
+#[test]
+fn expired_receipts_release_their_memory() {
+    let s = store();
+    at(&s, 0);
+    bootstrap(&s);
+    for op in 0..20_000 {
+        assert!(applied(&s, &in_epoch(&s, 100 + op, 1, b"v")));
+    }
+    assert!(s.guard().unwrap().receipt_slots() >= 20_000);
+    fence(
+        &s,
+        50_000,
+        1,
+        control::Writer {
+            retired_through: 1,
+            admitted_through: 2,
+        },
+    );
+    at(&s, DAY);
+    assert!(applied(&s, &in_epoch(&s, 50_001, 2, b"after")));
+    let state = s.guard().unwrap();
+    assert_eq!(state.receipts.len(), 1);
+    let slots = state.receipt_slots();
+    assert!(slots <= 64, "expired receipts still hold {slots} slots");
+}
+
+/// Collection stays amortized O(1) per commit when expiry, fence release and compaction run
+/// against a large live set: none of them may revisit what is retained.
+#[test]
+fn release_and_compaction_cost_is_independent_of_retained_receipts() {
+    let s = store();
+    at(&s, 0);
+    bootstrap(&s);
+    fence(
+        &s,
+        2,
+        1,
+        control::Writer {
+            retired_through: 0,
+            admitted_through: 2,
+        },
+    );
+    // 5,000 epoch-1 receipts published one second apart, then epoch 1 is retired.
+    for i in 0..5_000u64 {
+        at(&s, i);
+        assert!(applied(&s, &in_epoch(&s, 100 + u128::from(i), 1, b"v")));
+    }
+    at(&s, 5_000);
+    fence(
+        &s,
+        3,
+        2,
+        control::Writer {
+            retired_through: 1,
+            admitted_through: 2,
+        },
+    );
+    // Each later commit expires about one old receipt while ~5,000 stay live.
+    let before = visits(&s);
+    for j in 0..2_000u64 {
+        at(&s, DAY + j);
+        assert!(applied(&s, &in_epoch(&s, 10_000 + u128::from(j), 2, b"v")));
+    }
+    let churn = visits(&s) - before;
+    assert!(
+        churn <= 4 * 2_000,
+        "expiry and compaction examined {churn} entries for 2,000 commits"
+    );
+    assert!(s.guard().unwrap().receipts.len() >= 4_000);
+    // Thousands of aged epoch-2 receipts parked; fence commits that do not retire epoch 2 must
+    // not walk them.
+    at(&s, 3 * DAY);
+    assert!(applied(&s, &in_epoch(&s, 20_000, 2, b"v")));
+    assert!(s.guard().unwrap().parked.values().flatten().count() > 0);
+    let before = visits(&s);
+    for k in 0..50u64 {
+        fence(
+            &s,
+            30_000 + u128::from(k),
+            2,
+            control::Writer {
+                retired_through: 1,
+                admitted_through: 3 + k,
+            },
+        );
+    }
+    let release = visits(&s) - before;
+    assert!(
+        release <= 4 * 50,
+        "fence release examined {release} entries for 50 fence commits"
+    );
+}
