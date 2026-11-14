@@ -49,6 +49,11 @@ pub(crate) struct MemoryV4 {
     started: Instant,
     state: Mutex<State>,
 }
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the most candidate entries the last scan on this thread held at once.
+    static SCAN_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(|_| Failure::Overloaded)?;
@@ -301,6 +306,8 @@ impl MemoryV4 {
             }
         }
         matches.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        #[cfg(test)]
+        SCAN_HELD.with(|held| held.set(matches.capacity()));
         let mut rows = reserve(matches.len().min(r.max_items))?;
         let mut used = 0usize;
         let mut more = false;
