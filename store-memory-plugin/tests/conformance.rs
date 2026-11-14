@@ -141,7 +141,7 @@ fn linked_and_dropped_primitives_preserve_replay_empty_values_ranges_and_cursor_
             let fingerprint = candidate.fingerprint();
             for original in [candidate.clone(), candidate.clone()] {
                 assert!(
-                    matches!(store.commit_for_test(original).await.unwrap(),Decision::Applied(result) if result.0.is_empty())
+                    matches!(store.commit_for_test(original).await.unwrap(),Decision::Applied(result) if result == Secret::new(Vec::new()))
                 );
             }
             assert_eq!(candidate.fingerprint(), fingerprint);
