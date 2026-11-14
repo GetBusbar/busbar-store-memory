@@ -571,7 +571,7 @@ impl MemoryV4 {
             };
             namespaces.push(ns);
         }
-        namespaces.sort_unstable_by_key(|(ns, _)| *ns);
+        namespaces.sort_by_key(|(ns, _)| *ns);
         namespaces.dedup_by(|later, kept| {
             let same = later.0 == kept.0;
             if same {
