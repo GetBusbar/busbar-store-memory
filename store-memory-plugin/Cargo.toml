@@ -26,8 +26,11 @@ busbar-contract = { workspace = true }
 [dev-dependencies]
 busbar-contract = { workspace = true, features = ["test-seal"] }
 busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-tokio = { workspace = true, features = ["rt", "time", "net"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net"] }
 serde_json = { workspace = true }
+# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
+busbar-kernel = { workspace = true, features = ["test-support"] }
+async-trait = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_MEMORY_STORE_CDYLIB", "BUSBAR_GOVERNANCE_TEST_STORE_PLUGIN"]
