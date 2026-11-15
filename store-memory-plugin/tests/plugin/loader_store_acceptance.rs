@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The normal composition-root axis selects the actual neutral memory door.
-mod support;
+use crate::support;
 use busbar_contract::persistence::{Durability, Read, ReadResult};
 use std::sync::Arc;
 #[test]

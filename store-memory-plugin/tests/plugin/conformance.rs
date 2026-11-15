@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The actual linked and dropped product answer neutral primitives identically.
-mod support;
+use crate::support;
 use busbar_contract::{persistence::*, Secret};
 use std::sync::Arc;
 const NS: NamespaceId = NamespaceId([9; 16]);

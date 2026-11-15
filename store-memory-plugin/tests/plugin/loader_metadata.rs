@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Memory product identity and native facts through the ordinary loader.
-mod support;
+use crate::support;
 use busbar_contract::persistence::{Durability, PersistenceBackend};
 
 #[test]

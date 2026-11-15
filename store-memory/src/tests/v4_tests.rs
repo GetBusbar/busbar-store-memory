@@ -175,7 +175,8 @@ fn effects_replay_original_observation_and_conflicting_body_and_epochs() {
     let Decision::Applied(result) = replay.decision else {
         panic!()
     };
-    assert_eq!(result.expose_own(&s.owner), b"result");
+    // Results are never echoed: a replayed Applied carries empty bytes (core a425d51fae).
+    assert!(result.expose_own(&s.owner).is_empty());
     let conflict = prepared(candidate(&s, 2, vec![put(b"k", b"changed")]));
     assert!(matches!(
         s.commit_test(&conflict).unwrap().decision,

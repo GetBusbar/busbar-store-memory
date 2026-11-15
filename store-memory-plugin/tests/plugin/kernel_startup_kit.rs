@@ -3,7 +3,7 @@
 
 //! The kernel's store kit (STORE-STARTUP-KIT, decision 190 item 2) over the actual memory store:
 //! Startup conformance from the pinned core, run against this store through its linked door.
-mod support;
+use crate::support;
 use busbar_contract::persistence::PersistenceBackend;
 use busbar_kernel::persistence::store_kit::{self, Fixture};
 use std::sync::Arc;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-mod support;
+use crate::support;
 
 use busbar_contract::abi::sdk::migrate::Migrated;
 use busbar_plugin_loader::dispatch::{load::raw, migrate};

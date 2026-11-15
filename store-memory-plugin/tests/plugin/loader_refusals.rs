@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Malformed admissions made by changing only metadata on this real memory product.
-mod support;
+use crate::support;
 use busbar_store_memory::MACRO_DOOR;
 use std::sync::Arc;
 #[derive(Clone, Copy)]
