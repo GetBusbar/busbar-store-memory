@@ -35,8 +35,8 @@ Blank settings, `null` and `{}` use host resource admission. The optional positi
 `input_budget_bytes` setting supplies an explicit native request allocation budget;
 unknown settings are refused. No secret references are required.
 
-Ordinary startup uses the same door's configuration migration to remove the formerly ignored
-`store.settings.token` before secret resolution. The conversion never resolves or displays its
+Ordinary startup uses the same door's configuration migration (`src/migrate.rs`): a bag written by 1.5.5 never
+was read, so every key in it is dropped with one report line, before secret resolution. The conversion never resolves or displays its
 value; repeating it changes nothing.
 
 ## Versioning

@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-mod migration;
+mod migrate;
 
 /// The native primitive backend and its actual lifecycle door.
 mod v4;

@@ -8,5 +8,5 @@ mod kernel_startup_kit;
 mod loader_metadata;
 mod loader_refusals;
 mod loader_store_acceptance;
-mod migration;
+mod migrate;
 mod support;

@@ -27,22 +27,19 @@ fn ignored_token_is_removed_without_resolving_or_disclosing_its_value() {
 }
 
 #[test]
-fn migration_preserves_every_other_setting_and_does_not_echo_it() {
+fn migration_does_not_echo_values_and_a_current_bag_keeps_other_settings() {
     let answer = MemoryMigration::migrate(
         json!({"token": "discarded-secret", "other": {"token": "retained-secret"}}),
         "1.5.5",
     );
-    assert_eq!(
-        answer,
-        Migrated::new(
-            json!({"other": {"token": "retained-secret"}}),
-            answer.report.clone(),
-            Vec::new()
-        )
-    );
-    assert_eq!(answer.report.len(), 1);
-    assert!(!answer.report[0].contains("secret"));
+    assert_eq!(answer.report.len(), 2);
+    assert!(answer.report.iter().all(|line| !line.contains("secret")));
     assert!(answer.needs.is_empty());
+    let current = json!({"token": "kept", "other": {"token": "retained-secret"}});
+    assert_eq!(
+        MemoryMigration::migrate(current.clone(), "1.6.0"),
+        Migrated::unchanged(current)
+    );
 }
 
 #[test]

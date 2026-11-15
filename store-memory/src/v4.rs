@@ -20,7 +20,7 @@ busbar_contract::store_v4_door!(
     env!("CARGO_PKG_VERSION"),
     1024,
     settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("settings.schema.json")),
-    migrate: busbar_contract::abi::sdk::migrate::Migrator<crate::migration::MemoryMigration>,
+    migrate: busbar_contract::abi::sdk::migrate::Migrator<crate::migrate::MemoryMigration>,
 );
 type Value = Secret<Vec<u8>, Own>;
 type NamespaceRecords = HashMap<Vec<u8>, Value>;
