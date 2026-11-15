@@ -24,12 +24,14 @@ busbar-store-memory = { path = "../store-memory" }
 busbar-contract = { workspace = true }
 
 [dev-dependencies]
+# The plugin test facade (SDK-SAFE-TEST-HOST): tests load the memory door, linked and as this
+# package's cdylib, and drive it through its safe host, with no unsafe and no loader edge.
+busbar-plugin-test = { workspace = true }
+# The host's caller binding (`services::test_caller_binding`) and the test-only `SlotSeal`, both
+# behind contract `test-seal`, which the facade does not forward at the pin.
 busbar-contract = { workspace = true, features = ["test-seal"] }
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net"] }
 serde_json = { workspace = true }
-# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
-busbar-kernel = { workspace = true, features = ["test-support"] }
 async-trait = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]

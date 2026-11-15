@@ -7,7 +7,7 @@ use busbar_contract::persistence::{Durability, PersistenceBackend};
 
 #[test]
 fn actual_memory_open_reports_ephemeral_native_metadata() {
-    let statement = busbar_plugin_loader::dispatch::rendering_of(busbar_store_memory::door)
+    let statement = busbar_plugin_test::rendering_of(busbar_store_memory::door)
         .expect("Memory Statement renders");
     let stated = busbar_contract::abi::mechanism::rendering::read(&statement)
         .expect("Memory Statement reads");
