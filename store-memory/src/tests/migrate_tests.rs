@@ -2,111 +2,102 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use serde_json::json;
-
-#[test]
-fn ignored_token_is_removed_without_resolving_or_disclosing_its_value() {
-    for token in [
-        json!("private-token-sentinel"),
-        json!({"env": "UNAVAILABLE_MEMORY_TOKEN_SENTINEL"}),
-        json!(null),
-        json!(["arbitrary-old-value"]),
-    ] {
-        let answer = MemoryMigration::migrate(json!({"token": token}), "1.5.5");
-        assert_eq!(
-            answer,
-            Migrated::new(
-                json!({}),
-                vec!["removed settings.token: the memory store never used this setting".into()],
-                Vec::new()
-            )
-        );
-        let repeated = MemoryMigration::migrate(json!({}), "1.5.5");
-        assert_eq!(repeated, Migrated::unchanged(json!({})));
-    }
-}
-
-#[test]
-fn migration_does_not_echo_values_and_a_current_bag_keeps_other_settings() {
-    let answer = MemoryMigration::migrate(
-        json!({"token": "discarded-secret", "other": {"token": "retained-secret"}}),
-        "1.5.5",
-    );
-    assert_eq!(answer.report.len(), 2);
-    assert!(answer.report.iter().all(|line| !line.contains("secret")));
-    assert!(answer.needs.is_empty());
-    let current = json!({"token": "kept", "other": {"token": "retained-secret"}});
-    assert_eq!(
-        MemoryMigration::migrate(current.clone(), "1.6.0"),
-        Migrated::unchanged(current)
-    );
-}
-
-#[test]
-fn settings_without_token_are_unchanged() {
-    for settings in [json!({}), json!(null), json!({"other": 1}), json!([])] {
-        assert_eq!(
-            MemoryMigration::migrate(settings.clone(), "1.6.0"),
-            Migrated::unchanged(settings)
-        );
-    }
-}
 
 fn line(key: &str) -> String {
     format!("removed settings.{key}: the memory store never used this setting")
 }
 
-fn sorted(mut lines: Vec<String>) -> Vec<String> {
-    lines.sort();
-    lines
+fn canonical(settled: &Settled) -> serde_json::Value {
+    serde_json::from_slice(settled.canonical.as_ref().expect("a converted bag")).expect("JSON")
 }
 
 #[test]
-fn a_1_5_5_bag_drops_every_key_with_one_report_line_each() {
-    // 1.5.5 never read the bag, so every key goes, not only `token`.
-    let answer = MemoryMigration::migrate(json!({"token": "x"}), "1.5.5");
-    assert_eq!(
-        answer,
-        Migrated::new(json!({}), vec![line("token")], Vec::new())
-    );
-
-    let answer = MemoryMigration::migrate(
-        json!({"token": "x", "input_budget_bytes": 4096, "other": {"nested": "secret-sentinel"}}),
-        "1.5.5",
-    );
-    assert_eq!(answer.report.len(), 3);
-    assert_eq!(
-        sorted(answer.report.clone()),
-        sorted(vec![
-            line("token"),
-            line("input_budget_bytes"),
-            line("other")
-        ])
-    );
-    assert!(answer.report.iter().all(|l| !l.contains("secret-sentinel")));
-    assert!(answer.needs.is_empty());
-    assert_eq!(
-        answer,
-        Migrated::new(json!({}), answer.report.clone(), Vec::new())
-    );
-    // Repeating on the migrated bag changes nothing.
-    assert_eq!(
-        MemoryMigration::migrate(json!({}), "1.5.5"),
-        Migrated::unchanged(json!({}))
-    );
-}
-
-#[test]
-fn a_current_bag_echoes_byte_identical() {
-    for settings in [
-        json!({"token": "x"}),
-        json!({"input_budget_bytes": 4096}),
-        json!({"other": 1, "token": null}),
-        json!({}),
+fn a_1_5_5_token_is_dropped_without_resolving_or_disclosing_its_value() {
+    for token in [
+        r#""private-token-sentinel""#,
+        r#"{"env":"UNAVAILABLE_MEMORY_TOKEN_SENTINEL"}"#,
+        "null",
+        r#"["arbitrary-old-value"]"#,
     ] {
+        let bag = format!(r#"{{"token":{token}}}"#);
+        let settled = settle(bag.as_bytes()).expect("a 1.5.5 bag converts");
+        assert_eq!(canonical(&settled), serde_json::json!({}));
+        assert_eq!(settled.removed, vec![line("token")]);
+        assert_eq!(settled.budget, usize::MAX);
+        assert!(settled.removed.iter().all(|l| !l.contains("sentinel")));
+    }
+}
+
+#[test]
+fn every_1_5_5_key_goes_with_one_report_line_each_and_the_budget_stays() {
+    // 1.5.5 never read the bag, so every key but the one 1.6 reads is dropped, not only `token`.
+    let settled =
+        settle(br#"{"token":"x","input_budget_bytes":4096,"other":{"nested":"secret-sentinel"}}"#)
+            .expect("converts");
+    assert_eq!(settled.budget, 4096);
+    assert_eq!(
+        canonical(&settled),
+        serde_json::json!({"input_budget_bytes": 4096})
+    );
+    let mut lines = settled.removed.clone();
+    lines.sort();
+    assert_eq!(lines, vec![line("other"), line("token")]);
+    assert!(lines.iter().all(|l| !l.contains("secret-sentinel")));
+}
+
+#[test]
+fn a_canonical_bag_answers_nothing_so_the_converted_one_is_a_fixed_point() {
+    for bag in [
+        &b""[..],
+        b"  \n",
+        b"null",
+        b"{}",
+        br#"{"input_budget_bytes":4096}"#,
+    ] {
+        let settled = settle(bag).expect("accepted");
+        assert_eq!(settled.canonical, None, "{}", String::from_utf8_lossy(bag));
+        assert!(settled.removed.is_empty());
+    }
+    let converted = settle(br#"{"token":"x"}"#).expect("converts");
+    let again = settle(converted.canonical.as_deref().expect("converted")).expect("accepted");
+    assert_eq!(
+        again.canonical, None,
+        "opening the settled bag changes nothing"
+    );
+}
+
+#[test]
+fn a_bad_bag_is_refused_as_config_naming_what_was_wrong() {
+    for (bag, reason) in [
+        (&b"{"[..], "invalid memory plugin config"),
+        (b"true", "got a boolean"),
+        (b"7", "got a number"),
+        (b"\"x\"", "got a string"),
+        (b"[1]", "got an array"),
+        (
+            br#"{"input_budget_bytes":0}"#,
+            "input_budget_bytes must be a positive integer",
+        ),
+        (
+            br#"{"input_budget_bytes":-1}"#,
+            "input_budget_bytes must be a positive integer",
+        ),
+        (
+            br#"{"input_budget_bytes":"1"}"#,
+            "input_budget_bytes must be a positive integer",
+        ),
+        (
+            br#"{"input_budget_bytes":1.5}"#,
+            "input_budget_bytes must be a positive integer",
+        ),
+    ] {
+        let fail = settle(bag).expect_err("refused");
         assert_eq!(
-            MemoryMigration::migrate(settings.clone(), "1.6.0"),
-            Migrated::unchanged(settings)
+            fail.code(),
+            refused::R_CONFIG,
+            "{}",
+            String::from_utf8_lossy(bag)
         );
+        assert!(fail.text().contains(reason), "{}: {}", reason, fail.text());
     }
 }

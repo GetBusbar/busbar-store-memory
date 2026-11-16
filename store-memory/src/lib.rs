@@ -24,3 +24,7 @@ pub mod linked {
 #[cfg(test)]
 #[path = "tests/settings_schema_tests.rs"]
 mod settings_schema_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_tests.rs"]
+mod engine_tests;
