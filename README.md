@@ -11,33 +11,30 @@ First-party signed kind:store plugin cdylib: the in-memory store, packaged as a 
 
 ## What it is for
 
-`busbar-store-memory` is a `kind: store` busbar plugin.
+`busbar-store-memory` is a `kind: store` busbar plugin on the MIN-3 SDK.
 
-Everything it holds is in RAM and lost on restart. The plugin implements coherent reads,
-ordered generation-checked pages, atomic conditional commits and an authoritative clock.
-Values remain opaque and keep wiping ownership. Core owns credentials, accounting, claims,
-collection relationships and retention; this backend does not interpret their schemas.
+Everything it holds is in RAM and lost on restart (it declares `FB_EPHEMERAL`, and `info` answers
+`DUR_EPHEMERAL`). The plugin runs the neutral primitives and reports facts: coherent reads, ordered
+generation-checked scan pages, the atomic commit (STORE-TRANSACTIONS M1: slot record, fences, time guard,
+predicates, mutations) and an authoritative clock. Values are opaque and wiped when dropped. Core owns
+credentials, accounting, claims, collection relationships, retention, fencing and retries; this backend
+does not interpret their schemas and decodes no control record.
 
-Each open creates fresh nonzero dataset, atomic-domain and clock identities. Receipt replay,
-execution fencing and namespace generations are part of the native primitive contract.
-Pre-open inspection uses the same exclusive state lock as native operations. A fresh process
-starts empty; this backend has no durable historical generation to recover after process exit.
-An existing nonempty state without valid current dataset control is refused, never reported empty.
-No retained legacy generation is exposed by this implementation; native generation-upgrade
-operations return `MissingCapability`. Prepared opening rechecks the original state and exact
-opaque admission marker under the same lock.
+Each open creates fresh nonzero dataset, atomic-domain and clock identities, so a fresh process starts empty
+and there is nothing older to convert or refuse. Slot rows live beside the records, never in them, and a
+`DeleteRange` on the slot namespace is the per-writer delete.
 
 ## Config
 
 Configured under `memory` or its canonical name `busbar-store-memory`.
 
-Blank settings, `null` and `{}` use host resource admission. The optional positive
-`input_budget_bytes` setting supplies an explicit native request allocation budget;
-unknown settings are refused. No secret references are required.
+Blank settings, `null` and `{}` use host resource admission. The optional positive `input_budget_bytes`
+setting is the most request bytes one `read`, `scan` or `commit` accepts. No secret references are required.
 
-Ordinary startup uses the same door's configuration migration to remove the formerly ignored
-`store.settings.token` before secret resolution. The conversion never resolves or displays its
-value; repeating it changes nothing.
+The store converts its own settings in `open` on every load path (boot, reload, admin install): a bag
+written by 1.5.5 was never read, so every key in it except `input_budget_bytes` is dropped with one log line
+naming the key, never its value, and the canonical bag goes back to core through `Open::settled`. Opening the
+canonical bag changes nothing (`src/migrate.rs`).
 
 ## Versioning
 
@@ -47,24 +44,20 @@ database to upgrade.
 
 ## Build
 
-```bash
-cargo build --release -p busbar-store-memory-plugin
-```
+CI builds the release cdylib in its own step with `--features dropped-in` on the
+`busbar-store-memory-plugin` package. `dropped-in` puts the `busbar_plugin` symbol (`export!`) in the
+cdylib; a build that links the logic crate as a row carries no export symbol.
 
 ## Tests
 
-```bash
-cargo build -p busbar-store-memory-plugin --lib --locked
-cargo test --workspace --locked
-```
-
-The store needs no server and no environment variable, so nothing is skipped locally or in CI: a
-failing test fails the build in both.
+The workspace tests need no server and no environment variable, so nothing is skipped locally or in CI: a
+failing test fails the build in both. The conformance suites (`busbar-plugin-test`) also run the
+release cdylib through admit when CI sets `BUSBAR_PLUGIN_CDYLIB`.
 
 ## Differences from 1.5.5
 
-The normal door now exposes the neutral primitive Store contract. Domain operations run in
-core over the shared persistence owners. There is no typed Store backend or alternate runtime.
+The plugin implements the MIN-3 store kind (`plugin!(Store, ..)`): no door function, no Statement
+rendering, no typed Store backend. Domain operations run in core over the shared persistence owners.
 
 ## License
 

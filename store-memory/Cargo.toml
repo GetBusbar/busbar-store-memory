@@ -6,34 +6,29 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The ephemeral in-memory backend for neutral Store persistence primitives."
+description = "The ephemeral in-memory store for busbar's kind:store plugin family, on the MIN-3 SDK: neutral read, scan and commit primitives over process memory."
 
 [lints]
 workspace = true
 
 [lib]
-# The logic crate exposes the same primitive door used by linked registration;
-# the sibling cdylib owns the single exported plugin symbol.
+# rlib only: the logic and `PLUGIN`. A build that LINKS this crate registers `&PLUGIN` as its row (no
+# symbol is exported from here); the dropped-in cdylib is `busbar-store-memory-plugin` (same repo),
+# which exports the same header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-contract and nothing else; third-party crates
-# come from the workspace table (`{ workspace = true }`), which is busbar's dependency policy.
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-# Runtime dependency stays neutral: the contract only, with no kernel/loader edge.
-busbar-contract = { workspace = true }
-# Lifecycle settings carry only an explicit native input allocation budget.
+busbar-plugin-abi = { workspace = true }
+# The settings bag is JSON; `open` reads and canonicalizes it.
 serde_json = { workspace = true }
-getrandom = { workspace = true }
 foldhash = { workspace = true }
-# Inline per-commit staging, so a small candidate stages its effects without a heap allocation.
-smallvec = { workspace = true }
+# Stored values are wiped when they are dropped.
+zeroize = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
-# The shared SDK store conformance cases (STORE-TRANSACTIONS §8) mint test-only slotted keys.
-busbar-contract = { workspace = true, features = ["test-seal"] }
-futures = { workspace = true }
+# The safe test host (rule 1b: the only busbar dev-dependency).
+busbar-plugin-test = { workspace = true }
 
-# Owner test sources consumed only by the assembly test harness.
-[package.metadata.busbar.test-sources]
-root = "tests/root/mod.rs"

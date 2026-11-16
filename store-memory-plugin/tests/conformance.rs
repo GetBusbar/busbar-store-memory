@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The memory store over the IF §14 conformance suites (`busbar-plugin-test`): the store suite runs the generic
+//! cases and the kind's contract cases (C-STORE-COMMIT, STORE-TRANSACTIONS §8 item 18; C-STORE-INFO, which
+//! requires `info` to answer DUR_EPHEMERAL exactly because `FB_EPHEMERAL` is declared; C-ALIAS for the
+//! `memory` word) against this plugin's own static (linked) and, when CI sets `BUSBAR_PLUGIN_CDYLIB` to the
+//! release cdylib it built in its own step, that image through admit. `suites::migrate` holds the round-31
+//! shape: a 1.5.5 bag converts on `open` and states its canonical form back, the canonical form is a fixed
+//! point, and a bad bag is refused as config.
+
+use busbar_plugin_abi::fail::refused;
+use busbar_plugin_test::suites::{self, MigrateExpect};
+use busbar_plugin_test::FakeNeeds;
+use busbar_store_memory_plugin::PLUGIN;
+
+#[test]
+fn the_store_suite_holds_for_this_plugin() {
+    suites::store(&PLUGIN, b"{}", FakeNeeds::new());
+}
+
+#[test]
+fn the_store_suite_holds_with_an_input_budget() {
+    suites::store(
+        &PLUGIN,
+        br#"{"input_budget_bytes":1048576}"#,
+        FakeNeeds::new(),
+    );
+}
+
+#[test]
+fn an_empty_bag_is_canonical_and_a_fixed_point() {
+    suites::migrate(
+        &PLUGIN,
+        b"{}",
+        FakeNeeds::new(),
+        MigrateExpect::Settled {
+            config: None,
+            core_cfg: &[],
+        },
+    );
+}
+
+#[test]
+fn a_1_5_5_token_bag_settles_to_the_empty_bag() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"token":"x"}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Settled {
+            config: Some(b"{}"),
+            core_cfg: &[],
+        },
+    );
+}
+
+#[test]
+fn every_1_5_5_key_is_dropped_and_the_budget_is_kept() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"token":"x","other":{"n":1},"input_budget_bytes":4096}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Settled {
+            config: Some(br#"{"input_budget_bytes":4096}"#),
+            core_cfg: &[],
+        },
+    );
+}
+
+#[test]
+fn a_bad_budget_is_refused_as_config() {
+    suites::migrate(
+        &PLUGIN,
+        br#"{"input_budget_bytes":0}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Refused(refused::R_CONFIG),
+    );
+}

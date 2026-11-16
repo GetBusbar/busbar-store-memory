@@ -12,26 +12,25 @@ description = "First-party signed kind:store plugin cdylib: the in-memory store,
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links; build the cdylib explicitly before dropped-door tests.
+# cdylib: the DROPPED-IN image, exporting `busbar_plugin`.
+# rlib: what the tests link.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in
+# cdylib may export it (compiled in = dropped in, one table: a busbar build that links this crate as a
+# row must carry no export symbol). OFF by default; the dropped-in artifact is the release lib of this
+# package with `--features dropped-in`, produced in its own CI step with no dev units (IF §14, §15.11).
+dropped-in = []
+
 [dependencies]
-# THE LOGIC, same repo: its `door` is the door this image exports. A busbar build that LINKS the
-# store names the logic crate, with no door symbol.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-store-memory = { path = "../store-memory" }
-# The `export_door!` macro (the one `unsafe` in the repo) lives here, not in the logic crate.
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-busbar-contract = { workspace = true, features = ["test-seal"] }
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net"] }
-serde_json = { workspace = true }
-# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
-busbar-kernel = { workspace = true, features = ["test-support"] }
-async-trait = { workspace = true }
+# The conformance suites (IF §14) and the R131 scan: the only busbar dev-dependency (rule 1b).
+busbar-plugin-test = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_MEMORY_STORE_CDYLIB", "BUSBAR_GOVERNANCE_TEST_STORE_PLUGIN"]
-empty-settings = ["BUSBAR_GOVERNANCE_TEST_STORE_SETTINGS"]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

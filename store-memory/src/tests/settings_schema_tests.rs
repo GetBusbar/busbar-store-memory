@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use crate::v4::MemoryV4;
-use busbar_contract::abi::sdk::store::v4::backend::Backend;
+//! The settings schema (D_SCHEMA) and `settle` (what `open` and `check` run) must give one verdict on every
+//! bag, and the schema must cover every shape `settle` accepts (IF §7.2 round 31: an older bag included).
+
+use crate::door::SETTINGS_SCHEMA;
+use crate::migrate::settle;
 
 #[test]
-fn settings_schema_matches_lifecycle_shapes() {
-    let schema: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../settings.schema.json")).expect("schema JSON");
-    let validator = jsonschema::validator_for(&schema).expect("valid settings schema");
+fn the_schema_and_open_agree_on_every_bag() {
+    let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).expect("schema JSON");
+    let validator = jsonschema::validator_for(&schema).expect("a valid settings schema");
     let cases: &[(&str, bool)] = &[
         (r#"{}"#, true),
         (r#"null"#, true),
@@ -16,29 +18,26 @@ fn settings_schema_matches_lifecycle_shapes() {
         (r#"{"input_budget_bytes":0}"#, false),
         (r#"{"input_budget_bytes":-1}"#, false),
         (r#"{"input_budget_bytes":"1"}"#, false),
-        (r#"{"token":null}"#, false),
-        (r#"{"token":{"env":"EXAMPLE_TOKEN"}}"#, false),
-        (r#"{"token":[]}"#, false),
-        (r#"{"unknown":0}"#, false),
+        // A 1.5.x bag: 1.5.5 never read it, so every key is accepted and dropped on open.
+        (r#"{"token":null}"#, true),
+        (r#"{"token":{"env":"EXAMPLE_TOKEN"}}"#, true),
+        (r#"{"token":[]}"#, true),
+        (r#"{"unknown":0}"#, true),
         (r#"[]"#, false),
         (r#""""#, false),
     ];
     for &(text, accepted) in cases {
         let value: serde_json::Value = serde_json::from_str(text).expect("case JSON");
         assert_eq!(validator.is_valid(&value), accepted, "schema: {text}");
-        assert_eq!(
-            <MemoryV4 as Backend>::validate(text.as_bytes()).is_ok(),
-            accepted,
-            "lifecycle: {text}"
-        );
+        assert_eq!(settle(text.as_bytes()).is_ok(), accepted, "open: {text}");
     }
-    assert!(<MemoryV4 as Backend>::validate(b"").is_ok());
+    // Blank settings are "none" for open; the schema never sees them (core hands it the parsed bag).
+    assert!(settle(b"").is_ok());
 }
 
 #[test]
-fn settings_schema_declares_only_the_native_allocation_budget() {
-    let schema: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../settings.schema.json")).unwrap();
+fn the_schema_declares_only_the_input_budget() {
+    let schema: serde_json::Value = serde_json::from_str(SETTINGS_SCHEMA).unwrap();
     assert_eq!(
         schema["properties"]
             .as_object()
@@ -47,33 +46,4 @@ fn settings_schema_declares_only_the_native_allocation_budget() {
             .collect::<Vec<_>>(),
         vec!["input_budget_bytes"]
     );
-    assert_eq!(schema["additionalProperties"], false);
-}
-
-/// Blank settings are "none"; malformed JSON and every non-object JSON value are refused, both by
-/// `validate` and by `open_with_secrets`.
-#[test]
-fn lifecycle_accepts_blank_settings_and_refuses_malformed_or_non_object_values() {
-    for blank in [&b""[..], b"   ", b"\n\t "] {
-        assert!(<MemoryV4 as Backend>::validate(blank).is_ok());
-        assert!(<MemoryV4 as Backend>::open(blank, &[], None).is_ok());
-    }
-    for (text, reason) in [
-        (&b"{"[..], "invalid memory plugin config"),
-        (b"true", "got a boolean"),
-        (b"7", "got a number"),
-        (b"\"x\"", "got a string"),
-        (b"[1]", "got an array"),
-        (
-            b"{\"x\":1}",
-            "unknown setting `x` (accepted: input_budget_bytes)",
-        ),
-    ] {
-        let validated = <MemoryV4 as Backend>::validate(text).unwrap_err();
-        assert!(validated.contains(reason), "{validated}");
-        let opened = <MemoryV4 as Backend>::open(text, &[], None)
-            .err()
-            .expect("open refuses what validate refuses");
-        assert!(opened.contains(reason), "{opened}");
-    }
 }

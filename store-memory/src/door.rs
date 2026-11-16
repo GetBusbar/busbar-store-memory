@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE KIND IMPL: the memory store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). Every method hands
+//! the request bytes, the host's clock and (for `commit`) the candidate's fingerprint to the [`Engine`] and
+//! returns what it wrote. The store never NEEDs: its operations touch only process memory, so each chain ends in
+//! its first poll and runs inline.
+
+use busbar_plugin_abi::fail::Fail;
+use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::need::ChainBytes;
+use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::records::{settled, Full, Out, Reply, Writer};
+use busbar_plugin_abi::{store, Store};
+
+use crate::engine::Engine;
+use crate::migrate;
+
+/// The JSON Schema of the settings bag. It covers every shape `open` accepts (round 31): the current one
+/// (`input_budget_bytes`) and a 1.5.x bag, whose other keys the store drops and states back through CONFIG.
+pub(crate) const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
+
+/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
+const OUT_MAX: u64 = 16 << 20;
+
+/// One instance: a fresh dataset, never persisted.
+pub struct MemoryStore {
+    engine: Engine,
+    /// The canonical bag `open` converted an older one to; `settled` states it back to core.
+    canonical: Option<Vec<u8>>,
+}
+
+/// 16 random bytes that are not all zero (a zero identity reads as absent).
+fn identity(h: &Host) -> Result<[u8; 16], Fail> {
+    loop {
+        let id = h.random::<16>()?;
+        if id != [0; 16] {
+            return Ok(id);
+        }
+    }
+}
+
+impl Open for MemoryStore {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let settled = config.with(migrate::settle)?;
+        for line in &settled.removed {
+            h.log(busbar_plugin_abi::host::level::WARN, line);
+        }
+        let engine = Engine::new(identity(h)?, identity(h)?, identity(h)?, settled.budget);
+        Ok(MemoryStore {
+            engine,
+            canonical: settled.canonical,
+        })
+    }
+
+    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+        match &self.canonical {
+            Some(bag) => settled::config(w, bag),
+            None => Ok(()),
+        }
+    }
+
+    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        // No endpoint: the store dials nothing.
+        migrate::settle(config).map(drop)
+    }
+
+    fn describe(d: &mut Describe<'_>) {
+        // What this store holds is lost when the process ends: `FB_EPHEMERAL`, and `info` answers DUR_EPHEMERAL.
+        d.facts(store::FB_EPHEMERAL)
+            .schema(SETTINGS_SCHEMA)
+            .max_out(OUT_MAX);
+    }
+}
+
+impl Store for MemoryStore {
+    async fn read(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+        let mut reply = Reply::new();
+        req.with(|bytes| self.engine.read(bytes, h.now_s(), &mut reply))?;
+        Ok(reply)
+    }
+
+    async fn scan(&self, _h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+        let mut reply = Reply::new();
+        req.with(|bytes| self.engine.scan(bytes, &mut reply))?;
+        Ok(reply)
+    }
+
+    async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
+        let mut reply = Reply::new();
+        cand.with(|bytes| {
+            // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate
+            // is the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
+            let digest = h.digest(Hash::Sha256, bytes)?;
+            let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
+                Fail::failed_because(
+                    busbar_plugin_abi::fail::failed::F_INTERNAL,
+                    "the host's SHA-256 is not 32 bytes",
+                )
+            })?;
+            self.engine.commit(bytes, fp, h.now_s(), &mut reply)
+        })?;
+        Ok(reply)
+    }
+
+    async fn clock(&self, h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {
+        let mut reply = Reply::new();
+        dataset.with(|bytes| self.engine.clock(bytes, h.now_s(), &mut reply))?;
+        Ok(reply)
+    }
+
+    fn info(&self, _h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+        out.put_pod(store::tag::INFO, &self.engine.info_rec())?;
+        Ok(())
+    }
+}
+
+busbar_plugin_abi::plugin!(Store, MemoryStore, former_names: "memory");

@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": ["object", "null"],
-  "additionalProperties": false,
   "default": {},
   "properties": {
     "input_budget_bytes": {
       "type": "integer",
       "minimum": 1,
-      "description": "Explicit native request allocation budget; omitted uses host admission."
+      "description": "The most request bytes one read, scan or commit accepts; omitted uses host admission."
     }
-  }
+  },
+  "description": "Every other key is a 1.5.x leftover (1.5.5 never read the bag): `open` drops it and states the canonical bag back."
 }
