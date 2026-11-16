@@ -52,10 +52,16 @@ rc_buffer = "deny"
 large_stack_arrays = "deny"
 large_futures = "deny"
 
+# SDK-SAFE-TEST-HOST §10.6 check 4: no member feature is test-only (no member declares a feature).
+[workspace.metadata.busbar]
+test-only-features = []
+
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "28352ebe6215b0a96be51b85954502dc5b1db7af" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "28352ebe6215b0a96be51b85954502dc5b1db7af" }
-busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "28352ebe6215b0a96be51b85954502dc5b1db7af" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "263c05ea64afdf2e3168727951e5a54727612a48" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "263c05ea64afdf2e3168727951e5a54727612a48" }
+busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "263c05ea64afdf2e3168727951e5a54727612a48" }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the members' one busbar test dependency, dev-only.
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "263c05ea64afdf2e3168727951e5a54727612a48" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
