@@ -92,6 +92,7 @@ fn scan_wipes_on(exit: Exit) {
                     max_rows: 1,
                     generation: 0,
                     max_bytes: u64::MAX,
+                    ..wire::ScanHead::ZERO
                 },
             )
             .unwrap();

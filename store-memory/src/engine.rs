@@ -20,15 +20,15 @@ use busbar_plugin_abi::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
 };
 use busbar_plugin_abi::records::{tag, Rec, RecErr, Records, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store as wire;
 use foldhash::HashMap;
-use zeroize::Zeroizing;
 
 /// `InfoRec.physical_version`: the memory store has one physical format, the STORE-TRANSACTIONS r39 one (the
 /// slot era without epoch rows is 2; nothing here persists, so there is nothing older to refuse).
 pub(crate) const PHYSICAL_VERSION: u32 = 3;
 
-type Value = Zeroizing<Vec<u8>>;
+type Value = SecureVec;
 type Table = HashMap<Vec<u8>, Value>;
 
 #[derive(Default)]
@@ -108,7 +108,11 @@ fn copy(source: &[u8]) -> Result<Vec<u8>, Fail> {
 }
 
 fn held(source: &[u8]) -> Result<Value, Fail> {
-    Ok(Zeroizing::new(copy(source)?))
+    #[cfg(test)]
+    allocation_tests::reserve_value()?;
+    let mut value = SecureVec::with_capacity(source.len()).map_err(|_| limit())?;
+    value.extend(source).map_err(|_| limit())?;
+    Ok(value)
 }
 
 fn stage<T>(into: &mut Vec<T>, item: T) -> Result<(), Fail> {
@@ -404,16 +408,12 @@ impl Engine {
             },
         )?;
         let mut last: &[u8] = &[];
+        let mut scratch = SecureVec::new();
         for row in &page {
-            let rec_head = wire::RowRec {
-                key_len: u32::try_from(row.0.len()).map_err(|_| limit())?,
-                _r: 0,
-            };
-            out.put_pod_tail(
-                wire::tag::ROW,
-                &rec_head,
-                &[row.0.as_slice(), row.1.as_slice()].concat(),
-            )?;
+            slot::write_row(out, &mut scratch, row.0, row.1).map_err(|e| match e {
+                slot::RowErr::Full(e) => Fail::from(e),
+                slot::RowErr::Size | slot::RowErr::Allocation => limit(),
+            })?;
             last = row.0.as_slice();
         }
         if more {
@@ -432,10 +432,24 @@ impl Engine {
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
         self.admit(req)?;
-        let c = slot::decode_commit(Records::new(req)).map_err(|e| match e {
-            CommitErr::Fault(e) => Fail::from(e),
-            CommitErr::Refused => invalid("a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0"),
+        let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
+            slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
+            slot::PrepareErr::Allocation => limit(),
+            slot::PrepareErr::Commit(CommitErr::Refused) => invalid("a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0"),
         })?;
+        let plan = slot::try_prelude_order(
+            c.head
+                .fences
+                .iter()
+                .chain(&c.predicates)
+                .map(|c| (&c.namespace, c.key, slot::Use::Condition))
+                .chain(
+                    c.mutations
+                        .iter()
+                        .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
+                ),
+        )
+        .map_err(|_| limit())?;
         // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
         self.bind(c.head.id.dataset)?;
         let answer = |code: u32, observed_at: u64| wire::Committed {
@@ -501,15 +515,13 @@ impl Engine {
         // Step 5: stage every effect (the only part that can fail), reserve room, then write the slot record
         // and apply, none of which can fail.
         let mut effects: Vec<Effect> = Vec::new();
-        let mut mutated: Vec<[u8; 16]> = Vec::new();
         for m in &c.mutations {
-            if !mutated.contains(&m.namespace) {
-                stage(&mut mutated, m.namespace)?;
-            }
             stage_mutation(&state, m, &mut effects)?;
         }
-        mutated.sort_unstable();
-        for ns in mutated {
+        for ns in plan
+            .iter()
+            .filter_map(|(ns, exclusive)| exclusive.then_some(*ns))
+        {
             let next = state
                 .generation(ns)?
                 .checked_add(1)

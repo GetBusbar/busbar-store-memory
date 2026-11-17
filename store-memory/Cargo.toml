@@ -24,8 +24,6 @@ busbar-plugin-abi = { workspace = true }
 # The settings bag is JSON; `open` reads and canonicalizes it.
 serde_json = { workspace = true }
 foldhash = { workspace = true }
-# Stored values are wiped when they are dropped.
-zeroize = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
