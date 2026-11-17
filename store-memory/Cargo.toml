@@ -24,11 +24,13 @@ busbar-plugin-abi = { workspace = true }
 # The settings bag is JSON; `open` reads and canonicalizes it.
 serde_json = { workspace = true }
 foldhash = { workspace = true }
-# Stored values are wiped when they are dropped.
-zeroize = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
 # The safe test host (rule 1b: the only busbar dev-dependency).
 busbar-plugin-test = { workspace = true, features = ["test-seal"] }
 
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Q24 proves freed-byte wiping with the shipped allocator and both scanner controls.
+tikv-jemallocator = { workspace = true }

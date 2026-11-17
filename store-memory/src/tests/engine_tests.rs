@@ -888,3 +888,54 @@ fn a_request_over_the_input_budget_is_refused_before_it_is_decoded() {
         &try_commit(&tight, &big, 100).err().expect("refused")
     ));
 }
+
+#[test]
+fn condition_only_namespaces_never_become_generation_targets() {
+    let e = engine();
+    let mut c = candidate(1, 1, vec![]);
+    c.fences = vec![absent(b"fence")];
+    c.predicates = vec![(wire::GENERATION_NS, OTHER.to_vec(), None)];
+    assert_eq!(code(&e, &c, 100), wire::COMMIT_APPLIED);
+    for namespace in [NS, OTHER, wire::GENERATION_NS] {
+        assert_eq!(
+            try_scan(&e, namespace, b"", None, None, 10, u64::MAX)
+                .unwrap()
+                .generation,
+            0,
+            "conditions alone do not advance generations"
+        );
+    }
+}
+
+#[test]
+fn mixed_namespace_plan_preserves_mutation_input_order_and_unique_generations() {
+    let e = engine();
+    let mut c = candidate(
+        1,
+        1,
+        vec![
+            put(b"k", b"first"),
+            Mutation::Put(OTHER, b"k".to_vec(), b"other".to_vec()),
+            put(b"k", b"last"),
+        ],
+    );
+    c.fences = vec![(wire::GENERATION_NS, NS.to_vec(), None)];
+    c.predicates = vec![(OTHER, b"absent".to_vec(), None), absent(b"k")];
+    assert_eq!(code(&e, &c, 100), wire::COMMIT_APPLIED);
+    assert_eq!(get(&e, b"k"), Some(b"last".to_vec()));
+    for namespace in [NS, OTHER] {
+        assert_eq!(
+            try_scan(&e, namespace, b"", None, None, 10, u64::MAX)
+                .unwrap()
+                .generation,
+            1,
+            "each mutated namespace advances exactly once"
+        );
+    }
+    assert_eq!(
+        try_scan(&e, wire::GENERATION_NS, b"", None, None, 10, u64::MAX)
+            .unwrap()
+            .generation,
+        0
+    );
+}
