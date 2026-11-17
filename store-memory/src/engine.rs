@@ -616,3 +616,7 @@ fn stage_mutation(state: &State, m: &Mut<'_>, effects: &mut Vec<Effect>) -> Resu
         _ => Err(corrupt()),
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/custody_tests.rs"]
+mod custody_tests;

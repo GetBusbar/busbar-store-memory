@@ -32,3 +32,7 @@ jsonschema = { workspace = true }
 # The safe test host (rule 1b: the only busbar dev-dependency).
 busbar-plugin-test = { workspace = true, features = ["test-seal"] }
 
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Q24 proves freed-byte wiping with the shipped allocator and both scanner controls.
+tikv-jemallocator = { workspace = true }
