@@ -620,3 +620,7 @@ fn stage_mutation(state: &State, m: &Mut<'_>, effects: &mut Vec<Effect>) -> Resu
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/custody_tests.rs"]
 mod custody_tests;
+
+#[cfg(test)]
+#[path = "tests/allocation_tests.rs"]
+mod allocation_tests;
