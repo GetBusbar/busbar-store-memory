@@ -57,13 +57,16 @@ fn request(slot: u32, replacements: bool) -> Reply {
                     operation: [5; 16],
                     writer_epoch: 1,
                     execution_epoch: 1,
-                    ..wire::AttemptId::ZERO
                 },
                 codec: wire::CODEC_VERSION,
                 slot,
                 seq: 1,
-                guard: wire::TimeGuard::ZERO,
-                ..wire::CandHead::ZERO
+                guard: wire::TimeGuard {
+                    flags: 0,
+                    _r: 0,
+                    not_before: 0,
+                    before: 0,
+                },
             },
         )
         .unwrap();
@@ -83,7 +86,6 @@ fn request(slot: u32, replacements: bool) -> Reply {
                     tag: wire::MUTATION_PUT,
                     key_len: 3,
                     exact_length: 0,
-                    ..wire::MutationRec::ZERO
                 },
                 &tail,
             )

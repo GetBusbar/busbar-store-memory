@@ -5,7 +5,7 @@
 //! Linux and the shipped allocator are required; both scanner controls must pass.
 
 use super::*;
-use busbar_plugin_abi::records::{Full, Nested, Pod, Reply};
+use busbar_plugin_abi::records::{Full, Nested, Pod, Reply, U32s};
 use busbar_plugin_test::canary_scan::WipeProof;
 
 #[global_allocator]
@@ -27,6 +27,24 @@ struct ScanWriter {
 impl Writer for ScanWriter {
     fn put(&mut self, tag: u16, body: &[u8]) -> Result<(), Full> {
         self.metadata.put(tag, body)
+    }
+    fn put_parts(&mut self, tag: u16, parts: &[&[u8]]) -> Result<(), Full> {
+        self.metadata.put_parts(tag, parts)
+    }
+    fn put_pod_nested<T: Pod>(
+        &mut self,
+        tag: u16,
+        prefix: &T,
+        fill: impl FnOnce(&mut Nested<'_>) -> Result<(), Full>,
+    ) -> Result<(), Full> {
+        self.metadata.put_pod_nested(tag, prefix, fill)
+    }
+    fn put_u32s(
+        &mut self,
+        tag: u16,
+        fill: impl FnOnce(&mut U32s<'_>) -> Result<(), Full>,
+    ) -> Result<(), Full> {
+        self.metadata.put_u32s(tag, fill)
     }
     fn put_pod<T: Pod>(&mut self, tag: u16, value: &T) -> Result<(), Full> {
         self.metadata.put_pod(tag, value)
@@ -92,7 +110,6 @@ fn scan_wipes_on(exit: Exit) {
                     max_rows: 1,
                     generation: 0,
                     max_bytes: u64::MAX,
-                    ..wire::ScanHead::ZERO
                 },
             )
             .unwrap();
