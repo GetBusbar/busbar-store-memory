@@ -20,6 +20,6 @@ a test now reaches the plugin only through `busbar-plugin-test` (rule 1b, no `un
 | `tests/plugin/conformance_preopen.rs`, `loader_store_acceptance.rs` | dropped with reason: the pre-open inspection and `DoorPersistenceAxis` seams are deleted with the door |
 | `tests/plugin/kernel_startup_kit.rs` | dropped here, owed at W2-SW-STORE: the kernel's `store_kit` needs epoch rows (STORE-TRANSACTIONS §10 step 2), so it gates at that re-pin, not in this port |
 | `store-memory/tests/root/*` (`linked_products.rs`: a store row by door function or macro door; the built-in store as a linked row of the store axis) | dropped with reason: there is no door function, macro door or `linked::STORE` tuple any more. The linked row is `&PLUGIN`, and "boots as the default absent store" is C-ABSENT-STORE (core's suite, selected by `FB_EPHEMERAL`) |
-| `store-memory/declares.json` | untouched: inert in this repo (the stamp carries kind and ABI now) |
+| `store-memory/declares.json` | deleted: the stamp carries kind and ABI, the packer refuses the legacy declares flag, and CI passes that flag for any file it finds here |
 
 Nothing here was run locally (no builds on the Mac); CI runs it.

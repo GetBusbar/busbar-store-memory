@@ -97,22 +97,23 @@ fn request(slot: u32, replacements: bool) -> Reply {
 
 #[test]
 fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
-    // Two mutation values followed by the two mutation-only generation values.
-    for fail_at in 0..4 {
+    // Two mutation values, then the generation value of the namespace mutated for the first time (the other
+    // namespace's generation record exists and advances in place, with no value to copy).
+    for fail_at in 0..3 {
         let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
         let seed = request(0, false);
-        engine
-            .commit(seed.as_bytes(), [8; 32], 100, &mut Reply::new())
-            .unwrap();
+        engine.commit(seed.as_bytes(), [8; 32], || 100).unwrap();
         let previous = engine.guard().unwrap().slot_row(WRITER, 0).unwrap();
         let update = request(1, true);
-        let mut out = Reply::new();
         let failure = {
             let _refusal = Refusal::after(fail_at);
-            engine.commit(update.as_bytes(), [9; 32], 101, &mut out)
+            engine.commit(update.as_bytes(), [9; 32], || 101)
         };
-        assert_eq!(failure.unwrap_err().code(), failed::F_LIMIT);
-        assert!(out.as_bytes().is_empty(), "no COMMITTED verdict on refusal");
+        assert_eq!(
+            failure.err().map(|fail| fail.code()),
+            Some(failed::F_LIMIT),
+            "refused, so no COMMITTED verdict"
+        );
         {
             let state = engine.guard().unwrap();
             assert_eq!(state.get(FIRST, b"key"), Some(b"original".as_slice()));
@@ -126,9 +127,7 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
             assert_eq!(retained.observed, previous.observed);
             assert_eq!(retained.verdict, previous.verdict);
         }
-        engine
-            .commit(update.as_bytes(), [9; 32], 102, &mut Reply::new())
-            .unwrap();
+        engine.commit(update.as_bytes(), [9; 32], || 102).unwrap();
         let state = engine.guard().unwrap();
         assert_eq!(state.get(FIRST, b"key"), Some(b"replacement".as_slice()));
         assert_eq!(state.get(SECOND, b"key"), Some(b"added".as_slice()));

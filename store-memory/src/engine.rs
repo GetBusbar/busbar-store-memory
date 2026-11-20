@@ -10,8 +10,12 @@
 //! lock set `prelude_order` states is held by holding the only lock. Slot rows (G1) live beside the records, never
 //! in them, so a read or scan of `SLOT_NS` sees an ordinary empty namespace (N11). Generation records (G2) live
 //! in `GENERATION_NS` of the records home, written only here and never by a mutation.
+//!
+//! WHAT EACH ENTRY COSTS. Nothing is kept per commit: a slot row is overwritten in place, a generation record is
+//! advanced in place, and the records are what core put and has not deleted. `read` is one lookup per address
+//! and `commit` one per condition and mutation, whatever the store holds or has ever held. `scan` and a range
+//! delete walk every key their namespace holds now (a hash table has no order); nothing else depends on size.
 
-use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -19,7 +23,7 @@ use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
 };
-use busbar_plugin_abi::records::{tag, Rec, RecErr, Records, Writer};
+use busbar_plugin_abi::records::{record_size, tag, Rec, RecErr, Records, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store as wire;
 use foldhash::HashMap;
@@ -30,6 +34,8 @@ pub(crate) const PHYSICAL_VERSION: u32 = 3;
 
 type Value = SecureVec;
 type Table = HashMap<Vec<u8>, Value>;
+/// One address of a `read`: its namespace and its key, then (once looked up) the value found there.
+type Place<'a> = ([u8; 16], Option<&'a [u8]>);
 
 #[derive(Default)]
 struct State {
@@ -90,6 +96,15 @@ fn end(recs: &mut Records<'_>) -> Result<(), Fail> {
     }
 }
 
+/// One ADDRESS of a `read`: its namespace, then its key.
+fn address<'a>(rec: &Rec<'a>) -> Result<(wire::AddressRec, &'a [u8]), Fail> {
+    if rec.tag == wire::tag::ADDRESS {
+        Ok(rec.pod_tail()?)
+    } else {
+        Err(RecErr::Unknown(rec.tag).into())
+    }
+}
+
 /// Whether the observation satisfies the guard; flags outside the two bounds are a malformed request.
 fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
     if guard.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
@@ -100,6 +115,11 @@ fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
     Ok(lower && upper)
 }
 
+/// The bytes one answer record with a `body`-byte body takes; a size no buffer holds saturates.
+fn sized(body: usize) -> usize {
+    record_size(body).unwrap_or(usize::MAX)
+}
+
 fn copy(source: &[u8]) -> Result<Vec<u8>, Fail> {
     let mut v = Vec::new();
     v.try_reserve_exact(source.len()).map_err(|_| limit())?;
@@ -107,53 +127,17 @@ fn copy(source: &[u8]) -> Result<Vec<u8>, Fail> {
     Ok(v)
 }
 
+/// The store's own copy of a value: one exact allocation, written once and wiped when it is released.
 fn held(source: &[u8]) -> Result<Value, Fail> {
     #[cfg(test)]
     allocation_tests::reserve_value()?;
-    let mut value = SecureVec::with_capacity(source.len()).map_err(|_| limit())?;
-    value.extend(source).map_err(|_| limit())?;
-    Ok(value)
+    copy(source).map(SecureVec::from)
 }
 
 fn stage<T>(into: &mut Vec<T>, item: T) -> Result<(), Fail> {
     into.try_reserve(1).map_err(|_| limit())?;
     into.push(item);
     Ok(())
-}
-
-/// A scan candidate ordered by its raw key bytes alone; keys within a table are unique.
-struct Row<'a>(&'a Vec<u8>, &'a Value);
-
-impl PartialEq for Row<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-impl Eq for Row<'_> {}
-impl PartialOrd for Row<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Row<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(other.0)
-    }
-}
-
-/// One staged effect, applied only after everything that can fail has been staged.
-enum Effect {
-    Put {
-        ns: [u8; 16],
-        key: Vec<u8>,
-        value: Value,
-    },
-    Remove {
-        ns: [u8; 16],
-        key: Vec<u8>,
-    },
-    /// G1: the store's per-writer delete of every slot record.
-    CloseSlots([u8; 16]),
 }
 
 impl State {
@@ -186,13 +170,10 @@ impl State {
             .flatten()
     }
 
-    /// Records one evaluated verdict, reserving first so nothing is half written.
+    /// Records one evaluated verdict over the slot's last one, reserving first so nothing is half written.
     fn record(&mut self, writer: [u8; 16], slot: u32, row: SlotRow) -> Result<(), Fail> {
-        if !self.slots.contains_key(&writer) {
-            self.slots.try_reserve(1).map_err(|_| limit())?;
-            self.slots.insert(writer, Vec::new());
-        }
-        let rows = self.slots.get_mut(&writer).ok_or_else(corrupt)?;
+        self.slots.try_reserve(1).map_err(|_| limit())?;
+        let rows = self.slots.entry(writer).or_default();
         let index = slot as usize;
         if rows.len() <= index {
             rows.try_reserve(index + 1 - rows.len())
@@ -254,66 +235,83 @@ impl Engine {
         }
     }
 
-    /// `clock`: the authoritative UTC for the dataset, as one CLOCK record.
-    pub(crate) fn clock(
-        &self,
-        dataset: &[u8],
-        now: u64,
-        out: &mut impl Writer,
-    ) -> Result<(), Fail> {
+    /// `clock`: the authoritative UTC for the dataset, as its CLOCK record.
+    pub(crate) fn clock(&self, dataset: &[u8], now: u64) -> Result<wire::ClockRec, Fail> {
         self.bind(
             dataset
                 .try_into()
                 .map_err(|_| invalid("a dataset is 16 bytes"))?,
         )?;
-        out.put_pod(
-            wire::tag::CLOCK,
-            &wire::ClockRec {
-                observed_at: now,
-                authority: self.authority,
-            },
-        )?;
-        Ok(())
+        Ok(wire::ClockRec {
+            observed_at: now,
+            authority: self.authority,
+        })
     }
 
-    /// `read`: READ_DONE, then one VALUE per ADDRESS in order (none when the time guard fails).
-    pub(crate) fn read(&self, req: &[u8], now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+    /// `read`: READ_DONE, then one VALUE per ADDRESS in order (none when the time guard fails), written to the
+    /// writer `open` makes for the answer's exact size. `now` is read once the lock is held.
+    pub(crate) fn read<W: Writer>(
+        &self,
+        req: &[u8],
+        now: impl FnOnce() -> u64,
+        open: impl FnOnce(usize) -> W,
+    ) -> Result<W, Fail> {
         self.admit(req)?;
         let mut recs = Records::new(req);
         let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
-        let mut addresses: Vec<(wire::AddressRec, &[u8])> = Vec::new();
+        // Each address, then in its place the value found: a few places on the stack for the usual read, a list
+        // for the rest of a longer one.
+        let mut few: [Place<'_>; 4] = [([0; 16], None); 4];
+        let mut many: Vec<Place<'_>> = Vec::new();
+        let mut count = 0usize;
         while let Some(rec) = next(&mut recs)? {
-            if rec.tag != wire::tag::ADDRESS {
-                return Err(RecErr::Unknown(rec.tag).into());
+            let (at, key) = address(&rec)?;
+            match few.get_mut(count) {
+                Some(place) => *place = (at.namespace, Some(key)),
+                None => stage(&mut many, (at.namespace, Some(key)))?,
             }
-            stage(&mut addresses, rec.pod_tail::<wire::AddressRec>()?)?;
+            count += 1;
         }
         self.bind(head.dataset)?;
         let state = self.guard()?;
+        let now = now();
         let done = |code| wire::ReadDone {
             code,
             _r: 0,
             observed_at: now,
             authority: self.authority,
         };
+        let mut room = sized(size_of::<wire::ReadDone>());
         if !permits(&head.guard, now)? {
+            let mut out = open(room);
             out.put_pod(wire::tag::READ_DONE, &done(wire::READ_TIME_GUARD_FAILED))?;
-            return Ok(());
+            return Ok(out);
         }
+        for (namespace, place) in few.iter_mut().take(count).chain(&mut many) {
+            *place = place.and_then(|key| state.get(*namespace, key));
+            let body = size_of::<wire::ValueRec>() + place.map_or(0, <[u8]>::len);
+            room = room.saturating_add(sized(body));
+        }
+        let mut out = open(room);
         out.put_pod(wire::tag::READ_DONE, &done(wire::READ_VALUES))?;
-        for (address, key) in &addresses {
-            match state.get(address.namespace, key) {
+        for (_, value) in few.iter().take(count).chain(&many) {
+            match *value {
                 Some(value) => {
                     out.put_pod_tail(wire::tag::VALUE, &wire::ValueRec { found: 1, _r: 0 }, value)?
                 }
                 None => out.put_pod(wire::tag::VALUE, &wire::ValueRec { found: 0, _r: 0 })?,
             }
         }
-        Ok(())
+        Ok(out)
     }
 
-    /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain.
-    pub(crate) fn scan(&self, req: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+    /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain,
+    /// written to the writer `open` makes for the answer's exact size.
+    pub(crate) fn scan<W: Writer>(
+        &self,
+        req: &[u8],
+        open: impl FnOnce(usize) -> W,
+    ) -> Result<W, Fail> {
         self.admit(req)?;
         let mut recs = Records::new(req);
         let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
@@ -342,7 +340,9 @@ impl Engine {
         }
         let state = self.guard()?;
         let generation = state.generation(head.namespace)?;
+        let mut room = sized(size_of::<wire::ScanDone>());
         if !allow_change && pinned && head.generation != generation {
+            let mut out = open(room);
             out.put_pod(
                 wire::tag::SCAN_DONE,
                 &wire::ScanDone {
@@ -351,55 +351,59 @@ impl Engine {
                     generation,
                 },
             )?;
-            return Ok(());
+            return Ok(out);
         }
         let table = state.records.get(&head.namespace);
         // Only the smallest `max_rows + 1` matching keys can reach the page or decide `more`, so keep exactly
-        // those in a bounded max-heap instead of sorting every match.
+        // those in a bounded max-heap instead of sorting every match. Keys are unique, so the key alone orders.
         let keep = table
             .map_or(0, HashMap::len)
             .min(max_rows.saturating_add(1));
-        let mut heap = BinaryHeap::new();
+        let mut heap: BinaryHeap<(&[u8], &[u8])> = BinaryHeap::new();
         heap.try_reserve_exact(keep).map_err(|_| limit())?;
-        if let Some(table) = table {
-            for (key, value) in table {
-                if key.starts_with(prefix) && after.is_none_or(|a| key.as_slice() > a) {
-                    if heap.len() < keep {
-                        heap.push(Row(key, value));
-                    } else if let Some(mut largest) = heap.peek_mut() {
-                        if key < largest.0 {
-                            *largest = Row(key, value);
-                        }
+        for (key, value) in table.into_iter().flatten() {
+            if key.starts_with(prefix) && after.is_none_or(|a| key.as_slice() > a) {
+                if heap.len() < keep {
+                    heap.push((key.as_slice(), value.as_slice()));
+                } else if let Some(mut largest) = heap.peek_mut() {
+                    if key.as_slice() < largest.0 {
+                        *largest = (key.as_slice(), value.as_slice());
                     }
                 }
             }
         }
-        // Ascending, in the heap's own buffer.
+        // Ascending, in the heap's own buffer; the page is its leading rows.
         let matches = heap.into_sorted_vec();
-        let mut page: Vec<&Row<'_>> = Vec::new();
-        page.try_reserve_exact(matches.len().min(max_rows))
-            .map_err(|_| limit())?;
         let mut used = 0usize;
-        let mut more = false;
-        for row in &matches {
-            let size = row.0.len().checked_add(row.1.len()).ok_or_else(limit)?;
-            if page.len() == max_rows || size > max_bytes - used {
-                more = true;
+        let mut rows = 0usize;
+        for (key, value) in &matches {
+            let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
+            if rows == max_rows || size > max_bytes - used {
                 break;
             }
             used += size;
-            page.push(row);
+            rows += 1;
+            room = room.saturating_add(sized(size_of::<wire::RowRec>().saturating_add(size)));
         }
-        if more && page.is_empty() {
-            return Err(invalid(
-                "one row is larger than the scan's max_bytes, so no page can hold it",
-            ));
+        let (page, rest) = matches.split_at(rows);
+        let cursor = match (page.last(), rest.is_empty()) {
+            (_, true) => None,
+            (Some((last, _)), false) => Some(*last),
+            (None, false) => {
+                return Err(invalid(
+                    "one row is larger than the scan's max_bytes, so no page can hold it",
+                ))
+            }
+        };
+        if let Some(last) = cursor {
+            room = room.saturating_add(sized(last.len()));
         }
+        let mut out = open(room);
         out.put_pod(
             wire::tag::SCAN_DONE,
             &wire::ScanDone {
                 code: wire::SCAN_PAGE,
-                continuation: if more {
+                continuation: if cursor.is_some() {
                     wire::SCAN_CONTINUE
                 } else {
                     wire::SCAN_EXHAUSTED
@@ -407,175 +411,187 @@ impl Engine {
                 generation,
             },
         )?;
-        let mut last: &[u8] = &[];
         let mut scratch = SecureVec::new();
-        for row in &page {
-            slot::write_row(out, &mut scratch, row.0, row.1).map_err(|e| match e {
+        for (key, value) in page {
+            slot::write_row(&mut out, &mut scratch, key, value).map_err(|e| match e {
                 slot::RowErr::Full(e) => Fail::from(e),
                 slot::RowErr::Size | slot::RowErr::Allocation => limit(),
             })?;
-            last = row.0.as_slice();
         }
-        if more {
+        if let Some(last) = cursor {
             out.put(wire::tag::NEXT, last)?;
         }
-        Ok(())
+        Ok(out)
     }
 
-    /// `commit`: STORE-TRANSACTIONS §2.5 M1, one atomic transaction over the one lock. `fp` is the candidate's
-    /// fingerprint (the digest of the request bytes), `now` the store's own UTC.
+    /// `commit`: STORE-TRANSACTIONS §2.5 M1, one atomic transaction over the one lock; the answer is its
+    /// COMMITTED record. `fp` is the candidate's fingerprint (the digest of the request bytes), `now` the
+    /// store's own UTC, read once the lock is held.
     pub(crate) fn commit(
         &self,
         req: &[u8],
         fp: [u8; 32],
-        now: u64,
-        out: &mut impl Writer,
-    ) -> Result<(), Fail> {
+        now: impl FnOnce() -> u64,
+    ) -> Result<wire::Committed, Fail> {
         self.admit(req)?;
         let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
             slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
             slot::PrepareErr::Allocation => limit(),
             slot::PrepareErr::Commit(CommitErr::Refused) => invalid("a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0"),
         })?;
-        let plan = slot::try_prelude_order(
-            c.head
-                .fences
-                .iter()
-                .chain(&c.predicates)
-                .map(|c| (&c.namespace, c.key, slot::Use::Condition))
-                .chain(
-                    c.mutations
-                        .iter()
-                        .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
-                ),
-        )
-        .map_err(|_| limit())?;
         // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
         self.bind(c.head.id.dataset)?;
-        let answer = |code: u32, observed_at: u64| wire::Committed {
+        let mut state = self.guard()?;
+        let now = now();
+        let answer = |code| wire::Committed {
             code,
             _r: 0,
-            observed_at,
+            observed_at: now,
             authority: self.authority,
         };
-        let mut state = self.guard()?;
         let writer = c.head.id.writer;
+        let slotted = match c.head.slot {
+            CommitSlot::Slotted { slot: index, seq } => Some((index, seq)),
+            CommitSlot::SelfFenced => None,
+        };
         // Step 2: the slot record. Replay, STALE and OPID_CONFLICT each write nothing.
-        if let CommitSlot::Slotted { slot: index, seq } = c.head.slot {
+        if let Some((index, seq)) = slotted {
             let row = state.slot_row(writer, index);
             match slot::judge(row.as_ref(), seq, &fp) {
                 Judgement::Fresh => {}
-                Judgement::Stale => {
-                    out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_STALE, now))?;
-                    return Ok(());
-                }
-                Judgement::OpIdConflict => {
-                    out.put_pod(
-                        wire::tag::COMMITTED,
-                        &answer(wire::COMMIT_OPID_CONFLICT, now),
-                    )?;
-                    return Ok(());
-                }
+                Judgement::Stale => return Ok(answer(wire::COMMIT_STALE)),
+                Judgement::OpIdConflict => return Ok(answer(wire::COMMIT_OPID_CONFLICT)),
                 Judgement::Replay => {
-                    let row = row.ok_or_else(corrupt)?;
-                    out.put_pod(wire::tag::COMMITTED, &row.replay(self.authority))?;
-                    return Ok(());
+                    return row
+                        .map(|row| row.replay(self.authority))
+                        .ok_or_else(corrupt)
                 }
             }
         }
         // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
         if !c.head.fences.iter().all(|f| condition_holds(&state, f)) {
-            out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_FENCED, now))?;
-            return Ok(());
+            return Ok(answer(wire::COMMIT_FENCED));
         }
         // Step 4: the time guard, then the predicates, are the verdict. Every evaluated verdict is recorded.
         let verdict = if !permits(&c.head.guard, now)? {
-            Some(Verdict::TimeGuard)
+            Verdict::TimeGuard
         } else if !c.predicates.iter().all(|p| condition_holds(&state, p)) {
-            Some(Verdict::Conflict)
+            Verdict::Conflict
         } else {
-            None
+            Verdict::Applied
         };
-        let row = |verdict: Verdict| SlotRow {
-            seq: match c.head.slot {
-                CommitSlot::Slotted { seq, .. } => seq,
-                CommitSlot::SelfFenced => 0,
-            },
-            fp,
-            verdict,
-            observed: now,
+        // Step 5: copy what the store will keep and reserve its room (all that can fail), then write the slot
+        // record and apply, neither of which can fail. Only an applied verdict has mutations to apply.
+        let mutations: &[Mut<'_>] = if verdict == Verdict::Applied {
+            &c.mutations
+        } else {
+            &[]
         };
-        if let Some(verdict) = verdict {
-            if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
-                state.record(writer, index, row(verdict))?;
-            }
-            out.put_pod(wire::tag::COMMITTED, &answer(verdict.code(), now))?;
-            return Ok(());
+        // The namespaces mutated, each once (the one lock already is step 0's whole lock set).
+        let mutated = slot::try_prelude_order(
+            mutations
+                .iter()
+                .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
+        )
+        .map_err(|_| limit())?;
+        let mut puts: Vec<(Vec<u8>, Value)> = Vec::new();
+        for m in mutations.iter().filter(|m| m.tag == wire::MUTATION_PUT) {
+            stage(&mut puts, (copy(m.key)?, held(m.value)?))?;
         }
-        // Step 5: stage every effect (the only part that can fail), reserve room, then write the slot record
-        // and apply, none of which can fail.
-        let mut effects: Vec<Effect> = Vec::new();
-        for m in &c.mutations {
-            stage_mutation(&state, m, &mut effects)?;
-        }
-        for ns in plan
-            .iter()
-            .filter_map(|(ns, exclusive)| exclusive.then_some(*ns))
-        {
-            let next = state
-                .generation(ns)?
-                .checked_add(1)
-                .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
-            stage(
-                &mut effects,
-                Effect::Put {
-                    ns: wire::GENERATION_NS,
-                    key: copy(&ns)?,
-                    value: held(&next.to_le_bytes())?,
-                },
-            )?;
-        }
-        let mut inserts: Vec<([u8; 16], usize)> = Vec::new();
-        for effect in &effects {
-            if let Effect::Put { ns, .. } = effect {
-                match inserts.iter().position(|(seen, _)| seen == ns) {
-                    Some(at) => inserts[at].1 += 1,
-                    None => stage(&mut inserts, (*ns, 1))?,
-                }
+        // A namespace mutated for the first time gets its generation record; every later one advances in place.
+        let mut first: Vec<(Vec<u8>, Value)> = Vec::new();
+        for (ns, _) in &mutated {
+            match state.generation(*ns)? {
+                0 => stage(&mut first, (copy(ns)?, held(&1u64.to_le_bytes())?))?,
+                u64::MAX => return Err(invalid("a namespace's generation counter is exhausted")),
+                _ => {}
             }
         }
-        state
-            .records
-            .try_reserve(inserts.len())
-            .map_err(|_| limit())?;
-        for (ns, count) in inserts {
+        if !mutated.is_empty() {
             state
                 .records
-                .entry(ns)
+                .try_reserve(mutated.len() + 1)
+                .map_err(|_| limit())?;
+            state
+                .records
+                .entry(wire::GENERATION_NS)
                 .or_default()
-                .try_reserve(count)
+                .try_reserve(first.len())
                 .map_err(|_| limit())?;
         }
-        if let CommitSlot::Slotted { slot: index, .. } = c.head.slot {
-            state.record(writer, index, row(Verdict::Applied))?;
+        for (ns, _) in &mutated {
+            let count = mutations
+                .iter()
+                .filter(|m| m.tag == wire::MUTATION_PUT && m.namespace == *ns)
+                .count();
+            if count > 0 {
+                state
+                    .records
+                    .entry(*ns)
+                    .or_default()
+                    .try_reserve(count)
+                    .map_err(|_| limit())?;
+            }
         }
-        for effect in effects {
-            match effect {
-                Effect::Put { ns, key, value } => {
-                    state.records.entry(ns).or_default().insert(key, value);
-                }
-                Effect::Remove { ns, key } => {
-                    if let Some(table) = state.records.get_mut(&ns) {
-                        table.remove(&key);
+        if let Some((index, seq)) = slotted {
+            let row = SlotRow {
+                seq,
+                fp,
+                verdict,
+                observed: now,
+            };
+            state.record(writer, index, row)?;
+        }
+        let mut puts = puts.into_iter();
+        for m in mutations {
+            match m.tag {
+                wire::MUTATION_PUT => {
+                    if let Some((key, value)) = puts.next() {
+                        state
+                            .records
+                            .entry(m.namespace)
+                            .or_default()
+                            .insert(key, value);
                     }
                 }
-                Effect::CloseSlots(closed) => {
-                    state.slots.remove(&closed);
+                // G1: the store's per-writer delete of every slot record. The decode admits a `SLOT_NS`
+                // mutation only as this range, with the 16-byte writer as its prefix (G2).
+                _ if m.namespace == wire::SLOT_NS => {
+                    if let Ok(closed) = <[u8; 16]>::try_from(m.key) {
+                        state.slots.remove(&closed);
+                    }
+                }
+                // The decode admits no other tag than a delete and a range delete.
+                other => {
+                    if let Some(table) = state.records.get_mut(&m.namespace) {
+                        if other == wire::MUTATION_DELETE {
+                            table.remove(m.key);
+                        } else {
+                            table.retain(|key, _| {
+                                !(key.starts_with(m.key) && key.len() as u64 == m.exact_length)
+                            });
+                        }
+                    }
                 }
             }
         }
-        out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_APPLIED, now))?;
-        Ok(())
+        if let Some(generations) = state.records.get_mut(&wire::GENERATION_NS) {
+            let mut first = first.into_iter();
+            for (ns, _) in &mutated {
+                let record = generations
+                    .get_mut(ns.as_slice())
+                    .and_then(|value| <&mut [u8; 8]>::try_from(&mut **value).ok());
+                match record {
+                    Some(bytes) => *bytes = (u64::from_le_bytes(*bytes) + 1).to_le_bytes(),
+                    None => {
+                        if let Some((key, value)) = first.next() {
+                            generations.insert(key, value);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(answer(verdict.code()))
     }
 }
 
@@ -585,50 +601,6 @@ fn condition_holds(state: &State, c: &Cond<'_>) -> bool {
     slot::holds(c.tag, c.expected, state.get(c.namespace, c.key))
 }
 
-/// Stages one mutation's effects against the pre-mutation state (a `DeleteRange` selects its keys now).
-fn stage_mutation(state: &State, m: &Mut<'_>, effects: &mut Vec<Effect>) -> Result<(), Fail> {
-    match m.tag {
-        wire::MUTATION_PUT => stage(
-            effects,
-            Effect::Put {
-                ns: m.namespace,
-                key: copy(m.key)?,
-                value: held(m.value)?,
-            },
-        ),
-        wire::MUTATION_DELETE => stage(
-            effects,
-            Effect::Remove {
-                ns: m.namespace,
-                key: copy(m.key)?,
-            },
-        ),
-        wire::MUTATION_DELETE_RANGE if m.namespace == wire::SLOT_NS => {
-            // The decode guarantees a 16-byte writer prefix (G2).
-            let writer = <[u8; 16]>::try_from(m.key).map_err(|_| corrupt())?;
-            stage(effects, Effect::CloseSlots(writer))
-        }
-        wire::MUTATION_DELETE_RANGE => {
-            if let Some(table) = state.records.get(&m.namespace) {
-                for key in table.keys() {
-                    if key.starts_with(m.key) && key.len() as u64 == m.exact_length {
-                        stage(
-                            effects,
-                            Effect::Remove {
-                                ns: m.namespace,
-                                key: copy(key)?,
-                            },
-                        )?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        // The decode admits only the three mutation tags.
-        _ => Err(corrupt()),
-    }
-}
-
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/custody_tests.rs"]
 mod custody_tests;
@@ -636,3 +608,7 @@ mod custody_tests;
 #[cfg(test)]
 #[path = "tests/allocation_tests.rs"]
 mod allocation_tests;
+
+#[cfg(test)]
+#[path = "tests/growth_tests.rs"]
+mod growth_tests;

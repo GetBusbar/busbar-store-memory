@@ -19,5 +19,8 @@ pub use door::{MemoryStore, PLUGIN};
 #[path = "tests/engine_tests.rs"]
 mod engine_tests;
 #[cfg(test)]
+#[path = "tests/r0_rows.rs"]
+mod r0_rows;
+#[cfg(test)]
 #[path = "tests/settings_schema_tests.rs"]
 mod settings_schema_tests;

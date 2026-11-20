@@ -3,14 +3,14 @@
 
 //! THE KIND IMPL: the memory store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). Every method hands
 //! the request bytes, the host's clock and (for `commit`) the candidate's fingerprint to the [`Engine`] and
-//! returns what it wrote. The store never NEEDs: its operations touch only process memory, so each chain ends in
-//! its first poll and runs inline.
+//! returns its answer in a `Reply` allocated once at the answer's size. The store never NEEDs: its operations
+//! touch only process memory, so each chain ends in its first poll and runs inline.
 
 use busbar_plugin_abi::fail::Fail;
 use busbar_plugin_abi::host::{Hash, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out, Reply, Writer};
+use busbar_plugin_abi::records::{record_size, settled, Full, Out, Pod, Reply, Writer};
 use busbar_plugin_abi::{store, Store};
 
 use crate::engine::Engine;
@@ -28,6 +28,13 @@ pub struct MemoryStore {
     engine: Engine,
     /// The canonical bag `open` converted an older one to; `settled` states it back to core.
     canonical: Option<Vec<u8>>,
+}
+
+/// A one-record answer, in a block of exactly its size.
+fn answer<T: Pod>(tag: u16, record: &T) -> Result<Reply, Fail> {
+    let mut reply = Reply::with_capacity(record_size(size_of::<T>()).unwrap_or_default());
+    reply.put_pod(tag, record)?;
+    Ok(reply)
 }
 
 /// 16 random bytes that are not all zero (a zero identity reads as absent).
@@ -75,20 +82,15 @@ impl Open for MemoryStore {
 
 impl Store for MemoryStore {
     async fn read(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
-        let mut reply = Reply::new();
-        req.with(|bytes| self.engine.read(bytes, h.now_s(), &mut reply))?;
-        Ok(reply)
+        req.with(|bytes| self.engine.read(bytes, || h.now_s(), Reply::with_capacity))
     }
 
     async fn scan(&self, _h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
-        let mut reply = Reply::new();
-        req.with(|bytes| self.engine.scan(bytes, &mut reply))?;
-        Ok(reply)
+        req.with(|bytes| self.engine.scan(bytes, Reply::with_capacity))
     }
 
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
-        let mut reply = Reply::new();
-        cand.with(|bytes| {
+        let done = cand.with(|bytes| {
             // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate
             // is the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
             let digest = h.digest(Hash::Sha256, bytes)?;
@@ -98,15 +100,14 @@ impl Store for MemoryStore {
                     "the host's SHA-256 is not 32 bytes",
                 )
             })?;
-            self.engine.commit(bytes, fp, h.now_s(), &mut reply)
+            self.engine.commit(bytes, fp, || h.now_s())
         })?;
-        Ok(reply)
+        answer(store::tag::COMMITTED, &done)
     }
 
     async fn clock(&self, h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {
-        let mut reply = Reply::new();
-        dataset.with(|bytes| self.engine.clock(bytes, h.now_s(), &mut reply))?;
-        Ok(reply)
+        let clock = dataset.with(|bytes| self.engine.clock(bytes, h.now_s()))?;
+        answer(store::tag::CLOCK, &clock)
     }
 
     fn info(&self, _h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
