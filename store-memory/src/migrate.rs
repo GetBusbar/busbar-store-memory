@@ -45,18 +45,18 @@ fn kind_of(value: &Value) -> &'static str {
 /// REFUSED R_CONFIG: malformed JSON, a value that is not an object, or an `input_budget_bytes` that is not a
 /// positive integer.
 pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
-    let defaults = Settled {
+    let mut settled = Settled {
         budget: usize::MAX,
         canonical: None,
         removed: Vec::new(),
     };
     if bytes.trim_ascii().is_empty() {
-        return Ok(defaults);
+        return Ok(settled);
     }
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|e| config(format!("invalid memory plugin config: {e}")))?;
-    let object = match value {
-        Value::Null => return Ok(defaults),
+    let mut object = match value {
+        Value::Null => return Ok(settled),
         Value::Object(object) => object,
         other => {
             return Err(config(format!(
@@ -65,17 +65,20 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             )));
         }
     };
-    let budget = match object.get(BUDGET_KEY) {
-        None => usize::MAX,
-        Some(v) => v
+    let budget = object.remove(BUDGET_KEY);
+    if let Some(budget) = &budget {
+        settled.budget = budget
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n > 0)
-            .ok_or_else(|| config(format!("{BUDGET_KEY} must be a positive integer")))?,
-    };
-    let removed: Vec<String> = object
+            .ok_or_else(|| config(format!("{BUDGET_KEY} must be a positive integer")))?;
+    }
+    if object.is_empty() {
+        return Ok(settled);
+    }
+    // Every key left is one the store drops: a line each, and the canonical bag stated back.
+    settled.removed = object
         .keys()
-        .filter(|key| key.as_str() != BUDGET_KEY)
         .map(|key| {
             format!(
                 "removed settings.{}: the memory store never used this setting",
@@ -83,20 +86,15 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             )
         })
         .collect();
-    if removed.is_empty() {
-        return Ok(Settled { budget, ..defaults });
-    }
-    let mut kept = Map::new();
-    if let Some(v) = object.get(BUDGET_KEY) {
-        kept.insert(BUDGET_KEY.to_owned(), v.clone());
-    }
-    let canonical = serde_json::to_vec(&Value::Object(kept))
-        .map_err(|e| config(format!("invalid memory plugin config: {e}")))?;
-    Ok(Settled {
-        budget,
-        canonical: Some(canonical),
-        removed,
-    })
+    let kept: Map<String, Value> = budget
+        .into_iter()
+        .map(|budget| (BUDGET_KEY.to_owned(), budget))
+        .collect();
+    settled.canonical = Some(
+        serde_json::to_vec(&kept)
+            .map_err(|e| config(format!("invalid memory plugin config: {e}")))?,
+    );
+    Ok(settled)
 }
 
 #[cfg(test)]

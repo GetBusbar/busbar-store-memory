@@ -7,6 +7,7 @@
 use super::*;
 use busbar_plugin_abi::records::{Full, Nested, Pod, Reply, U32s};
 use busbar_plugin_test::canary_scan::WipeProof;
+use std::cell::Cell;
 
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -18,13 +19,14 @@ enum Exit {
     Panic,
 }
 
-struct ScanWriter {
+struct ScanWriter<'a> {
     metadata: Reply,
     exit: Exit,
-    rows: usize,
+    /// Counted outside the writer: the engine owns it, so a panic drops it.
+    rows: &'a Cell<usize>,
 }
 
-impl Writer for ScanWriter {
+impl Writer for ScanWriter<'_> {
     fn put(&mut self, tag: u16, body: &[u8]) -> Result<(), Full> {
         self.metadata.put(tag, body)
     }
@@ -53,7 +55,7 @@ impl Writer for ScanWriter {
         if tag != wire::tag::ROW {
             return self.metadata.put_pod_tail(tag, value, tail);
         }
-        self.rows += 1;
+        self.rows.set(self.rows.get() + 1);
         assert_eq!(tail.len(), 1 + busbar_plugin_test::canary_scan::PAYLOAD_LEN);
         assert_eq!(tail[0], b'k');
         std::hint::black_box(tail);
@@ -114,20 +116,21 @@ fn scan_wipes_on(exit: Exit) {
             )
             .unwrap();
         request.put(wire::tag::SCAN_PREFIX, b"").unwrap();
-        let mut writer = ScanWriter {
+        let rows = Cell::new(0);
+        let writer = |_: usize| ScanWriter {
             metadata: Reply::new(),
             exit,
-            rows: 0,
+            rows: &rows,
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            engine.scan(request.as_bytes(), &mut writer)
+            engine.scan(request.as_bytes(), writer).map(drop)
         }));
         match exit {
             Exit::Success => assert!(result.unwrap().is_ok()),
             Exit::Full => assert!(result.unwrap().is_err()),
             Exit::Panic => assert!(result.is_err()),
         }
-        assert_eq!(writer.rows, 1, "the writer saw the assembled row");
+        assert_eq!(rows.get(), 1, "the writer saw the assembled row");
     }
     proof.assert_absent("memory scan wipes its row scratch and retained value");
 }

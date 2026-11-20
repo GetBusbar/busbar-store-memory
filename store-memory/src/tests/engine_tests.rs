@@ -7,7 +7,7 @@
 
 use crate::engine::{Engine, PHYSICAL_VERSION};
 use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::records::{Rec, Records, Reply, Writer};
+use busbar_plugin_abi::records::{Records, Reply, Writer};
 use busbar_plugin_abi::store as wire;
 
 const DATASET: [u8; 16] = [7; 16];
@@ -160,20 +160,17 @@ fn fp_of(bytes: &[u8]) -> [u8; 32] {
     fp
 }
 
-fn first(reply: &Reply) -> Rec<'_> {
-    Records::new(reply.as_bytes())
-        .next_rec()
-        .expect("an answer record")
-        .expect("a well-formed record")
+/// The engine's writer for a `read` or `scan` answer; the size it is opened with must be the answer's own.
+fn opened(asked: &mut usize) -> impl FnOnce(usize) -> Reply + '_ {
+    move |bytes| {
+        *asked = bytes;
+        Reply::with_capacity(bytes)
+    }
 }
 
 fn try_commit(e: &Engine, c: &Candidate, now: u64) -> Result<wire::Committed, Fail> {
     let bytes = encode(c);
-    let mut out = Reply::new();
-    e.commit(&bytes, fp_of(&bytes), now, &mut out)?;
-    let rec = first(&out);
-    assert_eq!(rec.tag, wire::tag::COMMITTED);
-    let done = rec.pod::<wire::Committed>().expect("a COMMITTED record");
+    let done = e.commit(&bytes, fp_of(&bytes), || now)?;
     assert_eq!(
         done.authority, AUTHORITY,
         "every answer names the store's authority"
@@ -209,9 +206,15 @@ fn read_at(
         w.put_pod_tail(wire::tag::ADDRESS, &wire::AddressRec { namespace: ns }, key)
             .unwrap();
     }
-    let mut out = Reply::new();
-    e.read(w.as_bytes(), now, &mut out)
+    let mut asked = 0;
+    let out = e
+        .read(w.as_bytes(), || now, opened(&mut asked))
         .expect("the read answers");
+    assert_eq!(
+        asked,
+        out.len(),
+        "the answer is allocated once, at its size"
+    );
     let mut recs = Records::new(out.as_bytes());
     let done = recs
         .next_rec()
@@ -295,8 +298,13 @@ fn try_scan(
     if let Some(after) = after {
         w.put(wire::tag::SCAN_AFTER, after).unwrap();
     }
-    let mut out = Reply::new();
-    e.scan(w.as_bytes(), &mut out)?;
+    let mut asked = 0;
+    let out = e.scan(w.as_bytes(), opened(&mut asked))?;
+    assert_eq!(
+        asked,
+        out.len(),
+        "the answer is allocated once, at its size"
+    );
     let mut recs = Records::new(out.as_bytes());
     let done = recs
         .next_rec()
@@ -582,6 +590,31 @@ fn a_range_delete_removes_exactly_the_prefix_at_the_exact_length() {
 }
 
 #[test]
+fn a_range_delete_applies_in_mutation_order_like_every_other_mutation() {
+    let e = engine();
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"pre1", b"old")]), 100),
+        wire::COMMIT_APPLIED
+    );
+    // STORE-TRANSACTIONS §2.5 M1 step 5 applies the mutations in order, in every store: a key put before the
+    // range in the same commit is deleted by it, one put after it stays.
+    let mut c = candidate(
+        2,
+        1,
+        vec![
+            put(b"pre2", b"new"),
+            Mutation::Range(NS, b"pre".to_vec(), 4),
+            put(b"pre3", b"after"),
+        ],
+    );
+    c.slot = 1;
+    assert_eq!(code(&e, &c, 101), wire::COMMIT_APPLIED);
+    assert_eq!(get(&e, b"pre1"), None);
+    assert_eq!(get(&e, b"pre2"), None, "put before the range: deleted");
+    assert_eq!(get(&e, b"pre3"), Some(b"after".to_vec()));
+}
+
+#[test]
 fn each_applied_commit_bumps_the_generation_of_every_namespace_it_mutated_once() {
     let e = engine();
     assert_eq!(scan(&e, b"", None, 10).generation, 0);
@@ -740,6 +773,22 @@ fn a_read_names_a_value_per_address_in_order_and_the_guard_can_refuse_it() {
     assert_eq!(read_at(&e, NS, &[b"a"], late, 100), None);
 }
 
+#[test]
+fn a_read_of_more_addresses_than_fit_on_the_stack_answers_each_in_order() {
+    let e = engine();
+    seed(&e, &[b"k0", b"k2", b"k3", b"k5", b"k6"]);
+    // Four addresses sit in the read's stack places; the fifth and later spill to its list.
+    let keys: [&[u8]; 7] = [b"k0", b"k1", b"k2", b"k3", b"k4", b"k5", b"k6"];
+    for count in 0..=keys.len() {
+        let got = read_at(&e, NS, &keys[..count], unguarded(), 100).expect("unguarded");
+        let want: Vec<Option<Vec<u8>>> = keys[..count]
+            .iter()
+            .map(|key| (*key != b"k1" && *key != b"k4").then(|| key.to_vec()))
+            .collect();
+        assert_eq!(got, want, "{count} addresses");
+    }
+}
+
 fn seed(e: &Engine, keys: &[&[u8]]) {
     let puts = keys.iter().map(|k| put(k, k)).collect();
     assert_eq!(code(e, &candidate(100, 1, puts), 100), wire::COMMIT_APPLIED);
@@ -864,14 +913,10 @@ fn info_states_an_ephemeral_dataset_and_clock_answers_the_same_authority() {
     );
     assert_eq!(info.physical_version, PHYSICAL_VERSION);
     assert_eq!(info.durability, wire::DUR_EPHEMERAL);
-    let mut out = Reply::new();
-    e.clock(&DATASET, 1234, &mut out)
-        .expect("the clock answers");
-    let clock = first(&out).pod::<wire::ClockRec>().unwrap();
+    let clock = e.clock(&DATASET, 1234).expect("the clock answers");
     assert_eq!((clock.observed_at, clock.authority), (1234, AUTHORITY));
-    let mut refused_out = Reply::new();
-    assert!(e.clock(&[1; 16], 1, &mut refused_out).is_err());
-    assert!(e.clock(&[1; 3], 1, &mut refused_out).is_err());
+    assert!(e.clock(&[1; 16], 1).is_err());
+    assert!(e.clock(&[1; 3], 1).is_err());
 }
 
 #[test]

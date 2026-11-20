@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Nothing is kept per commit, and a commit costs the same on a store that has served many as on a new one.
+//! An earlier revision kept a receipt per commit and re-read every receipt on every commit; an engine that
+//! flushed one journal record per request slowed with each request until it stopped serving. These cases hold
+//! the store to the opposite: the state after 20,000 commits is the state after 10, and so is the cost.
+
+use super::*;
+use busbar_plugin_abi::records::Reply;
+use std::time::{Duration, Instant};
+
+const DATASET: [u8; 16] = [1; 16];
+const WRITER: [u8; 16] = [2; 16];
+const NS: [u8; 16] = [3; 16];
+/// The slots the writer cycles through, as a journal's flusher does.
+const SLOTS: u64 = 4;
+
+fn key(i: u64) -> [u8; 9] {
+    let mut key = [b'R'; 9];
+    key[1..].copy_from_slice(&i.to_be_bytes());
+    key
+}
+
+/// Commit `i` of a rolling window: put record `i`, delete record `i - 1`.
+fn rolling(i: u64) -> Reply {
+    let mut request = Reply::new();
+    request
+        .put_pod(
+            wire::tag::CAND_HEAD,
+            &wire::CandHead {
+                id: wire::AttemptId {
+                    dataset: DATASET,
+                    writer: WRITER,
+                    operation: [5; 16],
+                    writer_epoch: 1,
+                    execution_epoch: 1,
+                },
+                codec: wire::CODEC_VERSION,
+                slot: (i % SLOTS) as u32,
+                seq: i,
+                guard: wire::TimeGuard {
+                    flags: 0,
+                    _r: 0,
+                    not_before: 0,
+                    before: 0,
+                },
+            },
+        )
+        .unwrap();
+    let mutation = |tag, key_len| wire::MutationRec {
+        namespace: NS,
+        tag,
+        key_len,
+        exact_length: 0,
+    };
+    let mut put = key(i).to_vec();
+    put.extend_from_slice(&[0xA5; 256]);
+    request
+        .put_pod_tail(wire::tag::MUTATION, &mutation(wire::MUTATION_PUT, 9), &put)
+        .unwrap();
+    request
+        .put_pod_tail(
+            wire::tag::MUTATION,
+            &mutation(wire::MUTATION_DELETE, 9),
+            &key(i - 1),
+        )
+        .unwrap();
+    request.put(wire::tag::RESULT, b"result").unwrap();
+    request
+}
+
+fn apply(engine: &Engine, i: u64) -> Duration {
+    let request = rolling(i);
+    let started = Instant::now();
+    let done = engine
+        .commit(request.as_bytes(), [i as u8; 32], || i)
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(done.code, wire::COMMIT_APPLIED);
+    took
+}
+
+/// Everything the store holds: namespaces, records, slot-row places.
+fn held_things(engine: &Engine) -> (usize, usize, usize) {
+    let state = engine.guard().unwrap();
+    (
+        state.records.len(),
+        state.records.values().map(HashMap::len).sum(),
+        state.slots.values().map(Vec::len).sum(),
+    )
+}
+
+#[test]
+fn the_store_holds_after_many_commits_what_it_holds_after_a_few() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    for i in 1..=10 {
+        apply(&engine, i);
+    }
+    let early = held_things(&engine);
+    // The records namespace and the generation namespace; one live record and one generation record; one
+    // row place per slot the writer used.
+    assert_eq!(early, (2, 2, SLOTS as usize));
+    for i in 11..=20_000 {
+        apply(&engine, i);
+    }
+    assert_eq!(held_things(&engine), early, "nothing is kept per commit");
+    let state = engine.guard().unwrap();
+    assert_eq!(state.generation(NS).unwrap(), 20_000);
+    assert!(state.get(NS, &key(20_000)).is_some());
+    assert!(state.get(NS, &key(19_999)).is_none());
+}
+
+#[test]
+fn a_commit_costs_the_same_after_many_commits() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    // The fastest commit of a thousand is free of scheduling noise, and a cost that grew with the commits
+    // already served would raise it (the receipt sweep was forty times slower by commit 110,000).
+    let fastest = |range: std::ops::RangeInclusive<u64>| {
+        range
+            .map(|i| apply(&engine, i))
+            .min()
+            .unwrap_or(Duration::MAX)
+    };
+    fastest(1..=200);
+    let early = fastest(201..=1_200);
+    fastest(1_201..=19_000);
+    let late = fastest(19_001..=20_000);
+    assert!(
+        late <= early * 8,
+        "the fastest commit after 19,000 took {late:?}, against {early:?} at the start"
+    );
+}
