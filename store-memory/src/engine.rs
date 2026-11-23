@@ -137,9 +137,11 @@ fn custody(len: usize) -> Result<Value, Fail> {
 }
 
 /// Copies value bytes one at a time, never through `memcpy`. A libc `memcpy` stages the bytes it moves in
-/// caller-saved vector registers (aarch64 glibc: a 65..=128-byte copy leaves bytes 32..64 in q4/q5) and leaves
-/// them there; the next code that saves those registers writes the value onto a stack nobody wipes. A host
-/// writer that panics does exactly that: its unwind's first calls save q0..q7 on the way. `black_box` keeps
+/// caller-saved vector registers and leaves them there; the next code that saves those registers writes the
+/// value onto a stack nobody wipes. A host writer that panics does exactly that: the first unwind in a
+/// process makes libgcc_s resolve its lazily bound symbols, and the aarch64 glibc resolver
+/// (`_dl_runtime_resolve`) saves q0..q7 on the stack (shown on the CI runners: the old memcpy path leaks one
+/// copy cold, none with `LD_BIND_NOW` or after a warm-up panic). `black_box` keeps
 /// the compiler from turning this loop back into a `memcpy` or a vector loop, so at most one byte is ever in
 /// a register.
 fn fill(into: &mut [u8], from: &[u8]) {
