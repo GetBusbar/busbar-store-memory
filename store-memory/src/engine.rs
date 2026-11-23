@@ -127,11 +127,58 @@ fn copy(source: &[u8]) -> Result<Vec<u8>, Fail> {
     Ok(v)
 }
 
-/// The store's own copy of a value: one exact allocation, written once and wiped when it is released.
+/// `len` zero bytes, all live, in wiping custody before any value byte is written into them: one exact
+/// allocation, adopted without a copy.
+fn custody(len: usize) -> Result<Value, Fail> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| limit())?;
+    v.resize(len, 0);
+    Ok(SecureVec::from(v))
+}
+
+/// Copies value bytes one at a time, never through `memcpy`. A libc `memcpy` stages the bytes it moves in
+/// caller-saved vector registers (aarch64 glibc: a 65..=128-byte copy leaves bytes 32..64 in q4/q5) and leaves
+/// them there; the next code that saves those registers writes the value onto a stack nobody wipes. A host
+/// writer that panics does exactly that: its unwind's first calls save q0..q7 on the way. `black_box` keeps
+/// the compiler from turning this loop back into a `memcpy` or a vector loop, so at most one byte is ever in
+/// a register.
+fn fill(into: &mut [u8], from: &[u8]) {
+    for (to, byte) in into.iter_mut().zip(from) {
+        *to = std::hint::black_box(*byte);
+    }
+}
+
+/// The store's own copy of a value: one exact allocation, in custody before it is written, written once
+/// (see [`fill`]) and wiped when it is released.
 fn held(source: &[u8]) -> Result<Value, Fail> {
     #[cfg(test)]
     allocation_tests::reserve_value()?;
-    copy(source).map(SecureVec::from)
+    let mut value = custody(source.len())?;
+    fill(&mut value, source);
+    Ok(value)
+}
+
+/// One ROW (`RowRec`, then the key, then the value) assembled at the front of `scratch` and handed to `out`.
+/// `scratch` grows only when a row outgrows it; every byte of it is live, so its drop wipes all of it, on
+/// return and on unwind alike. Not `plumbing::write_row`, whose `memcpy` leaves the value in vector registers
+/// for a panicking writer's unwind to spill (see [`fill`]).
+fn put_row<W: Writer>(
+    out: &mut W,
+    scratch: &mut Value,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), Fail> {
+    let key_len = u32::try_from(key.len()).map_err(|_| limit())?;
+    let total = key.len().checked_add(value.len()).ok_or_else(limit)?;
+    if scratch.len() < total {
+        *scratch = custody(total)?;
+    }
+    let row = &mut scratch[..total];
+    let (k, v) = row.split_at_mut(key.len());
+    fill(k, key);
+    fill(v, value);
+    out.put_pod_tail(wire::tag::ROW, &wire::RowRec { key_len, _r: 0 }, row)?;
+    Ok(())
 }
 
 fn stage<T>(into: &mut Vec<T>, item: T) -> Result<(), Fail> {
@@ -413,10 +460,7 @@ impl Engine {
         )?;
         let mut scratch = SecureVec::new();
         for (key, value) in page {
-            slot::write_row(&mut out, &mut scratch, key, value).map_err(|e| match e {
-                slot::RowErr::Full(e) => Fail::from(e),
-                slot::RowErr::Size | slot::RowErr::Allocation => limit(),
-            })?;
+            put_row(&mut out, &mut scratch, key, value)?;
         }
         if let Some(last) = cursor {
             out.put(wire::tag::NEXT, last)?;
