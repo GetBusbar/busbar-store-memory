@@ -149,3 +149,115 @@ fn scan_scratch_wipes_after_full() {
 fn scan_scratch_wipes_after_writer_panic() {
     scan_wipes_on(Exit::Panic);
 }
+
+// S5 DIAGNOSTIC (temporary, reverted before the final fix): the old row path (memcpy into the value and
+// through plumbing::write_row) under a panicking writer, cold and after a warm-up panic, each with and
+// without LD_BIND_NOW, run as child processes so each is the first panic of its own process.
+fn diag_old_path(warm: bool) {
+    if std::env::var_os("S5DIAG").is_none() {
+        return;
+    }
+    if warm {
+        let _ = std::panic::catch_unwind(|| panic!("s5 warm-up panic"));
+    }
+    let proof = WipeProof::new();
+    {
+        let payload = proof.payload();
+        let value = SecureVec::from(copy(payload.as_slice()).unwrap());
+        let mut scratch = SecureVec::new();
+        let rows = Cell::new(0);
+        let mut w = ScanWriter {
+            metadata: Reply::new(),
+            exit: Exit::Panic,
+            rows: &rows,
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slot::write_row(&mut w, &mut scratch, b"k", value.as_slice()).is_ok()
+        }));
+        assert!(r.is_err());
+        drop(w);
+        drop(scratch);
+        drop(value);
+        drop(payload);
+    }
+    proof.assert_absent("s5diag old path");
+}
+
+fn diag_new_path(warm: bool) {
+    if std::env::var_os("S5DIAG").is_none() {
+        return;
+    }
+    if warm {
+        let _ = std::panic::catch_unwind(|| panic!("s5 warm-up panic"));
+    }
+    scan_wipes_on(Exit::Panic);
+}
+
+#[test]
+fn s5diag_old_cold() {
+    diag_old_path(false);
+}
+
+#[test]
+fn s5diag_old_warm() {
+    diag_old_path(true);
+}
+
+#[test]
+fn s5diag_new_cold() {
+    diag_new_path(false);
+}
+
+#[test]
+fn s5diag_zz_report() {
+    use std::fmt::Write as _;
+    let exe = std::env::current_exe().unwrap();
+    let mut report = String::from("S5DIAG REPORT\n");
+    let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    for line in cpu.lines().filter(|l| {
+        l.starts_with("CPU part") || l.starts_with("Features") || l.starts_with("CPU implementer")
+    }) {
+        let _ = writeln!(report, "S5DIAG cpu {line}");
+        if line.starts_with("CPU part") {
+            break;
+        }
+    }
+    let ver = std::process::Command::new("ldd").arg("--version").output();
+    if let Ok(v) = ver {
+        let _ = writeln!(
+            report,
+            "S5DIAG ldd {}",
+            String::from_utf8_lossy(&v.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+        );
+    }
+    for name in ["old_cold", "old_warm", "new_cold"] {
+        for bind_now in [false, true] {
+            let mut c = std::process::Command::new(&exe);
+            let test = String::from("engine::custody_tests::s5diag_") + name;
+            c.args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"]);
+            c.env("S5DIAG", "1");
+            if bind_now {
+                c.env("LD_BIND_NOW", "1");
+            } else {
+                c.env_remove("LD_BIND_NOW");
+            }
+            let o = c.output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr);
+            let out = String::from_utf8_lossy(&o.stdout);
+            let detail = err
+                .lines()
+                .chain(out.lines())
+                .find(|l| l.contains("canary") || l.contains("control") || l.contains("sentinel"))
+                .unwrap_or("");
+            let _ = writeln!(
+                report,
+                "S5DIAG {name} bind_now={bind_now} pass={} {detail}",
+                o.status.success()
+            );
+        }
+    }
+    panic!("{report}");
+}
