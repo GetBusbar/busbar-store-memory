@@ -38,25 +38,19 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
-/// Reads the bag: blank, `null` and `{}` are the defaults; an object keeps `input_budget_bytes` (a positive
-/// integer) and drops every other key; anything else is refused naming what was wrong.
+/// Reads the settings object and validates its input budget. Blank input and `null` use the defaults.
 ///
 /// # Errors
 /// REFUSED R_CONFIG: malformed JSON, a value that is not an object, or an `input_budget_bytes` that is not a
 /// positive integer.
-pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
-    let mut settled = Settled {
-        budget: usize::MAX,
-        canonical: None,
-        removed: Vec::new(),
-    };
+pub(crate) fn parse(bytes: &[u8]) -> Result<(usize, Map<String, Value>), Fail> {
     if bytes.trim_ascii().is_empty() {
-        return Ok(settled);
+        return Ok((usize::MAX, Map::new()));
     }
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|e| config(format!("invalid memory plugin config: {e}")))?;
-    let mut object = match value {
-        Value::Null => return Ok(settled),
+    let object = match value {
+        Value::Null => return Ok((usize::MAX, Map::new())),
         Value::Object(object) => object,
         other => {
             return Err(config(format!(
@@ -65,36 +59,44 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             )));
         }
     };
-    let budget = object.remove(BUDGET_KEY);
-    if let Some(budget) = &budget {
-        settled.budget = budget
+    let budget = match object.get(BUDGET_KEY) {
+        Some(value) => value
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n > 0)
-            .ok_or_else(|| config(format!("{BUDGET_KEY} must be a positive integer")))?;
-    }
-    if object.is_empty() {
-        return Ok(settled);
-    }
-    // Every key left is one the store drops: a line each, and the canonical bag stated back.
-    settled.removed = object
-        .keys()
-        .map(|key| {
-            format!(
-                "removed settings.{}: the memory store never used this setting",
-                key.escape_debug()
-            )
-        })
-        .collect();
-    let kept: Map<String, Value> = budget
-        .into_iter()
-        .map(|budget| (BUDGET_KEY.to_owned(), budget))
-        .collect();
-    settled.canonical = Some(
-        serde_json::to_vec(&kept)
-            .map_err(|e| config(format!("invalid memory plugin config: {e}")))?,
-    );
-    Ok(settled)
+            .ok_or_else(|| config(format!("{BUDGET_KEY} must be a positive integer")))?,
+        None => usize::MAX,
+    };
+    Ok((budget, object))
+}
+
+/// Retains the canonical setting and reports the name of each legacy key removed on open.
+pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
+    let (budget, mut object) = parse(bytes)?;
+    let mut removed = Vec::new();
+    object.retain(|key, _| {
+        if key == BUDGET_KEY {
+            return true;
+        }
+        removed.push(format!(
+            "removed settings.{}: the memory store never used this setting",
+            key.escape_debug()
+        ));
+        false
+    });
+    let canonical = if removed.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_vec(&object)
+                .map_err(|e| config(format!("invalid memory plugin config: {e}")))?,
+        )
+    };
+    Ok(Settled {
+        budget,
+        canonical,
+        removed,
+    })
 }
 
 #[cfg(test)]

@@ -69,7 +69,7 @@ impl Open for MemoryStore {
 
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         // No endpoint: the store dials nothing.
-        migrate::settle(config).map(drop)
+        migrate::parse(config).map(drop)
     }
 
     fn describe(d: &mut Describe<'_>) {

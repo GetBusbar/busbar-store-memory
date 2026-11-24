@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The settings schema (D_SCHEMA) and `settle` (what `open` and `check` run) must give one verdict on every
+//! The settings schema (D_SCHEMA) and `settle` (what `open` runs) must give one verdict on every
 //! bag, and the schema must cover every shape `settle` accepts (IF §7.2 round 31: an older bag included).
 
 use crate::door::SETTINGS_SCHEMA;

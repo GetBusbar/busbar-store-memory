@@ -32,6 +32,8 @@ use foldhash::HashMap;
 /// slot era without epoch rows is 2; nothing here persists, so there is nothing older to refuse).
 pub(crate) const PHYSICAL_VERSION: u32 = 3;
 
+const INLINE_READ_ADDRESSES: usize = 4;
+
 type Value = SecureVec;
 type Table = HashMap<Vec<u8>, Value>;
 /// One address of a `read`: its namespace and its key, then (once looked up) the value found there.
@@ -162,18 +164,22 @@ impl State {
         }
     }
 
-    fn slot_row(&self, writer: [u8; 16], slot: u32) -> Option<SlotRow> {
+    fn slot_row(&self, writer: [u8; 16], slot: u32) -> Option<&SlotRow> {
         self.slots
             .get(&writer)
             .and_then(|rows| rows.get(slot as usize))
-            .copied()
-            .flatten()
+            .and_then(Option::as_ref)
     }
 
     /// Records one evaluated verdict over the slot's last one, reserving first so nothing is half written.
     fn record(&mut self, writer: [u8; 16], slot: u32, row: SlotRow) -> Result<(), Fail> {
-        self.slots.try_reserve(1).map_err(|_| limit())?;
-        let rows = self.slots.entry(writer).or_default();
+        let rows = match self.slots.get_mut(&writer) {
+            Some(rows) => rows,
+            None => {
+                self.slots.try_reserve(1).map_err(|_| limit())?;
+                self.slots.entry(writer).or_default()
+            }
+        };
         let index = slot as usize;
         if rows.len() <= index {
             rows.try_reserve(index + 1 - rows.len())
@@ -261,7 +267,7 @@ impl Engine {
         let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
         // Each address, then in its place the value found: a few places on the stack for the usual read, a list
         // for the rest of a longer one.
-        let mut few: [Place<'_>; 4] = [([0; 16], None); 4];
+        let mut few = [([0; 16], None); INLINE_READ_ADDRESSES];
         let mut many: Vec<Place<'_>> = Vec::new();
         let mut count = 0usize;
         while let Some(rec) = next(&mut recs)? {
@@ -469,7 +475,7 @@ impl Engine {
         // Step 2: the slot record. Replay, STALE and OPID_CONFLICT each write nothing.
         if let Some((index, seq)) = slotted {
             let row = state.slot_row(writer, index);
-            match slot::judge(row.as_ref(), seq, &fp) {
+            match slot::judge(row, seq, &fp) {
                 Judgement::Fresh => {}
                 Judgement::Stale => return Ok(answer(wire::COMMIT_STALE)),
                 Judgement::OpIdConflict => return Ok(answer(wire::COMMIT_OPID_CONFLICT)),
@@ -585,7 +591,7 @@ impl Engine {
                             table.remove(m.key);
                         } else {
                             table.retain(|key, _| {
-                                !(key.starts_with(m.key) && key.len() as u64 == m.exact_length)
+                                !(key.len() as u64 == m.exact_length && key.starts_with(m.key))
                             });
                         }
                     }

@@ -103,7 +103,7 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
         let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
         let seed = request(0, false);
         engine.commit(seed.as_bytes(), [8; 32], || 100).unwrap();
-        let previous = engine.guard().unwrap().slot_row(WRITER, 0).unwrap();
+        let previous = *engine.guard().unwrap().slot_row(WRITER, 0).unwrap();
         let update = request(1, true);
         let failure = {
             let _refusal = Refusal::after(fail_at);
