@@ -354,16 +354,28 @@ impl Engine {
             return Ok(out);
         }
         let table = state.records.get(&head.namespace);
-        // Only the smallest `max_rows + 1` matching keys can reach the page or decide `more`, so keep exactly
-        // those in a bounded max-heap instead of sorting every match. Keys are unique, so the key alone orders.
+        // Keep at most one page and one lookahead. Every distinct key except the empty key costs at
+        // least one byte. For a nonempty prefix every matching key costs at least its length.
+        let byte_rows = if prefix.is_empty() {
+            max_bytes.saturating_add(1)
+        } else {
+            max_bytes / prefix.len()
+        };
         let keep = table
             .map_or(0, HashMap::len)
-            .min(max_rows.saturating_add(1));
+            .min(max_rows.min(byte_rows).saturating_add(1));
         let mut heap: BinaryHeap<(&[u8], &[u8])> = BinaryHeap::new();
-        heap.try_reserve_exact(keep).map_err(|_| limit())?;
+        if prefix.is_empty() && after.is_none() {
+            heap.try_reserve_exact(keep).map_err(|_| limit())?;
+        }
         for (key, value) in table.into_iter().flatten() {
             if key.starts_with(prefix) && after.is_none_or(|a| key.as_slice() > a) {
                 if heap.len() < keep {
+                    // Filtered scans allocate only as matches arrive, up to the same page bound.
+                    if heap.len() == heap.capacity() {
+                        let grow = heap.len().max(4).min(keep - heap.len());
+                        heap.try_reserve_exact(grow).map_err(|_| limit())?;
+                    }
                     heap.push((key.as_slice(), value.as_slice()));
                 } else if let Some(mut largest) = heap.peek_mut() {
                     if key.as_slice() < largest.0 {
@@ -487,31 +499,40 @@ impl Engine {
         } else {
             &[]
         };
-        // The namespaces mutated, each once (the one lock already is step 0's whole lock set).
-        let mutated = slot::try_prelude_order(
-            mutations
-                .iter()
-                .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
-        )
-        .map_err(|_| limit())?;
+        // The single mutex covers every namespace, so we only need each namespace's PUT count
+        // to reserve table capacity and advance its generation once.
+        let mut put_counts: HashMap<[u8; 16], usize> = HashMap::default();
         let mut puts: Vec<(Vec<u8>, Value)> = Vec::new();
-        for m in mutations.iter().filter(|m| m.tag == wire::MUTATION_PUT) {
-            stage(&mut puts, (copy(m.key)?, held(m.value)?))?;
+        for m in mutations {
+            let is_put = m.tag == wire::MUTATION_PUT;
+            if let Some(count) = put_counts.get_mut(&m.namespace) {
+                *count += usize::from(is_put);
+            } else {
+                put_counts.try_reserve(1).map_err(|_| limit())?;
+                put_counts.insert(m.namespace, usize::from(is_put));
+            }
+            if is_put {
+                stage(&mut puts, (copy(m.key)?, held(m.value)?))?;
+            }
         }
         // A namespace mutated for the first time gets its generation record; every later one advances in place.
         let mut first: Vec<(Vec<u8>, Value)> = Vec::new();
-        for (ns, _) in &mutated {
+        let mut new_tables = 0;
+        for (ns, &count) in &put_counts {
+            if count > 0 && !state.records.contains_key(ns) {
+                new_tables += 1;
+            }
             match state.generation(*ns)? {
                 0 => stage(&mut first, (copy(ns)?, held(&1u64.to_le_bytes())?))?,
                 u64::MAX => return Err(invalid("a namespace's generation counter is exhausted")),
                 _ => {}
             }
         }
-        if !mutated.is_empty() {
-            state
-                .records
-                .try_reserve(mutated.len() + 1)
-                .map_err(|_| limit())?;
+        if !first.is_empty() && !state.records.contains_key(&wire::GENERATION_NS) {
+            new_tables += 1;
+        }
+        state.records.try_reserve(new_tables).map_err(|_| limit())?;
+        if !first.is_empty() {
             state
                 .records
                 .entry(wire::GENERATION_NS)
@@ -519,11 +540,7 @@ impl Engine {
                 .try_reserve(first.len())
                 .map_err(|_| limit())?;
         }
-        for (ns, _) in &mutated {
-            let count = mutations
-                .iter()
-                .filter(|m| m.tag == wire::MUTATION_PUT && m.namespace == *ns)
-                .count();
+        for (ns, &count) in &put_counts {
             if count > 0 {
                 state
                     .records
@@ -576,19 +593,16 @@ impl Engine {
             }
         }
         if let Some(generations) = state.records.get_mut(&wire::GENERATION_NS) {
-            let mut first = first.into_iter();
-            for (ns, _) in &mutated {
-                let record = generations
+            for ns in put_counts.keys() {
+                if let Some(bytes) = generations
                     .get_mut(ns.as_slice())
-                    .and_then(|value| <&mut [u8; 8]>::try_from(&mut **value).ok());
-                match record {
-                    Some(bytes) => *bytes = (u64::from_le_bytes(*bytes) + 1).to_le_bytes(),
-                    None => {
-                        if let Some((key, value)) = first.next() {
-                            generations.insert(key, value);
-                        }
-                    }
+                    .and_then(|value| <&mut [u8; 8]>::try_from(&mut **value).ok())
+                {
+                    *bytes = (u64::from_le_bytes(*bytes) + 1).to_le_bytes();
                 }
+            }
+            for (key, value) in first {
+                generations.insert(key, value);
             }
         }
         Ok(answer(verdict.code()))
