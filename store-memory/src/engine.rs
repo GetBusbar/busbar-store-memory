@@ -14,7 +14,8 @@
 //! WHAT EACH ENTRY COSTS. Nothing is kept per commit: a slot row is overwritten in place, a generation record is
 //! advanced in place, and the records are what core put and has not deleted. `read` is one lookup per address
 //! and `commit` one per condition and mutation, whatever the store holds or has ever held. `scan` and a range
-//! delete walk every key their namespace holds now (a hash table has no order); nothing else depends on size.
+//! delete walk their namespace's whole table (a hash table has no order), which keeps the capacity of its
+//! largest size until its deletes empty it; nothing else depends on size.
 
 use std::collections::BinaryHeap;
 use std::sync::{Mutex, MutexGuard};
@@ -31,6 +32,10 @@ use foldhash::HashMap;
 /// `InfoRec.physical_version`: the memory store has one physical format, the STORE-TRANSACTIONS r39 one (the
 /// slot era without epoch rows is 2; nothing here persists, so there is nothing older to refuse).
 pub(crate) const PHYSICAL_VERSION: u32 = 3;
+
+/// The answer's own bound, `describe`'s `max_out`: one `read` answer or `scan` page, framing included, holds
+/// at most this many bytes (the SDK `Reply`'s ceiling, 16 MiB). A scan page stops short of it.
+pub(crate) const OUT_MAX: usize = 16 << 20;
 
 const INLINE_READ_ADDRESSES: usize = 4;
 
@@ -360,8 +365,9 @@ impl Engine {
         Ok(out)
     }
 
-    /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain,
-    /// written to the writer `open` makes for the answer's exact size.
+    /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value, and no more than the
+    /// [`OUT_MAX`] answer holds), NEXT when more remain, written to the writer `open` makes for the answer's exact
+    /// size.
     pub(crate) fn scan<W: Writer>(
         &self,
         req: &[u8],
@@ -416,9 +422,11 @@ impl Engine {
         } else {
             max_bytes / prefix.len()
         };
+        // Every row costs at least an empty ROW record of the answer, so no page holds more than this many.
+        let reply_rows = OUT_MAX / sized(size_of::<wire::RowRec>());
         let keep = table
             .map_or(0, HashMap::len)
-            .min(max_rows.min(byte_rows).saturating_add(1));
+            .min(max_rows.min(byte_rows).min(reply_rows).saturating_add(1));
         let mut heap: BinaryHeap<(&[u8], &[u8])> = BinaryHeap::new();
         if prefix.is_empty() && after.is_none() {
             heap.try_reserve_exact(keep).map_err(|_| limit())?;
@@ -445,12 +453,26 @@ impl Engine {
         let mut rows = 0usize;
         for (key, value) in &matches {
             let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
-            if rows == max_rows || size > max_bytes - used {
+            let row_room = sized(size_of::<wire::RowRec>().saturating_add(size));
+            // `room` never passes OUT_MAX, so the subtraction cannot wrap.
+            if rows == max_rows || size > max_bytes - used || row_room > OUT_MAX - room {
                 break;
             }
             used += size;
             rows += 1;
-            room = room.saturating_add(sized(size_of::<wire::RowRec>().saturating_add(size)));
+            room += row_room;
+        }
+        // When rows remain, NEXT must fit too: give back the page's last rows until it does. Dropping a row with
+        // a short key can leave one with a longer key last, so this loops.
+        while rows > 0 && rows < matches.len() {
+            let Some((last, value)) = matches.get(rows - 1) else {
+                break;
+            };
+            if sized(last.len()) <= OUT_MAX - room {
+                break;
+            }
+            room -= sized(size_of::<wire::RowRec>() + last.len() + value.len());
+            rows -= 1;
         }
         let (page, rest) = matches.split_at(rows);
         let cursor = match (page.last(), rest.is_empty()) {
@@ -458,7 +480,7 @@ impl Engine {
             (Some((last, _)), false) => Some(*last),
             (None, false) => {
                 return Err(invalid(
-                    "one row is larger than the scan's max_bytes, so no page can hold it",
+                    "one row is larger than the scan's max_bytes or the reply limit, so no page can hold it",
                 ))
             }
         };
@@ -655,6 +677,13 @@ impl Engine {
             }
             for (key, value) in first {
                 generations.insert(key, value);
+            }
+        }
+        // A namespace its deletes emptied is dropped, so its table's peak capacity goes back and a later scan
+        // or range delete walks nothing. Removal never allocates; an absent table reads as an empty one.
+        for ns in put_counts.keys() {
+            if state.records.get(ns).is_some_and(|table| table.is_empty()) {
+                state.records.remove(ns);
             }
         }
         Ok(answer(verdict.code()))

@@ -18,6 +18,10 @@ fn the_schema_and_open_agree_on_every_bag() {
         (r#"{"input_budget_bytes":0}"#, false),
         (r#"{"input_budget_bytes":-1}"#, false),
         (r#"{"input_budget_bytes":"1"}"#, false),
+        (r#"{"input_budget_bytes":null}"#, false),
+        (r#"{"input_budget_bytes":1.5}"#, false),
+        // A whole number written with a fraction is the schema's integer, and open reads it.
+        (r#"{"input_budget_bytes":4096.0}"#, true),
         // A 1.5.x bag: 1.5.5 never read it, so every key is accepted and dropped on open.
         (r#"{"token":null}"#, true),
         (r#"{"token":{"env":"EXAMPLE_TOKEN"}}"#, true),

@@ -281,25 +281,32 @@ fn try_scan(
     if generation.is_some() {
         flags |= wire::SCAN_FLAG_GENERATION;
     }
+    let head = wire::ScanHead {
+        dataset: DATASET,
+        namespace: ns,
+        flags,
+        max_rows,
+        generation: generation.unwrap_or(0),
+        max_bytes,
+    };
+    scan_page(e, &scan_request(&head, prefix, after))
+}
+
+/// A raw scan request: the head as given (any flags, any dataset), the prefix, and the cursor when there is one.
+fn scan_request(head: &wire::ScanHead, prefix: &[u8], after: Option<&[u8]>) -> Vec<u8> {
     let mut w = Reply::new();
-    w.put_pod(
-        wire::tag::SCAN_HEAD,
-        &wire::ScanHead {
-            dataset: DATASET,
-            namespace: ns,
-            flags,
-            max_rows,
-            generation: generation.unwrap_or(0),
-            max_bytes,
-        },
-    )
-    .unwrap();
+    w.put_pod(wire::tag::SCAN_HEAD, head).unwrap();
     w.put(wire::tag::SCAN_PREFIX, prefix).unwrap();
     if let Some(after) = after {
         w.put(wire::tag::SCAN_AFTER, after).unwrap();
     }
+    w.as_bytes().to_vec()
+}
+
+/// Runs one raw scan request and decodes its page.
+fn scan_page(e: &Engine, request: &[u8]) -> Result<Page, Fail> {
     let mut asked = 0;
-    let out = e.scan(w.as_bytes(), opened(&mut asked))?;
+    let out = e.scan(request, opened(&mut asked))?;
     assert_eq!(
         asked,
         out.len(),
@@ -982,5 +989,208 @@ fn mixed_namespace_plan_preserves_mutation_input_order_and_unique_generations() 
             .unwrap()
             .generation,
         0
+    );
+}
+
+// ---- audit regressions ----
+
+/// Core asks for 32 MiB scan pages; one answer holds 16 MiB. A page stops at the answer's limit and continues,
+/// never failing a scan a shorter page answers.
+#[test]
+fn a_scan_page_stops_at_the_reply_limit_instead_of_failing() {
+    let e = engine();
+    let value = vec![0xA5u8; 4 << 20];
+    for i in 0u8..5 {
+        let c = candidate(i, u64::from(i) + 1, vec![put(&[b'k', i], &value)]);
+        assert_eq!(code(&e, &c, 100), wire::COMMIT_APPLIED);
+    }
+    let first = try_scan(&e, NS, b"", None, None, 10, 32 << 20).expect("a page, not a failure");
+    assert_eq!(first.code, wire::SCAN_PAGE);
+    assert_eq!(
+        first.rows.len(),
+        3,
+        "three 4 MiB rows fit in one answer, four do not"
+    );
+    assert_eq!(first.continuation, wire::SCAN_CONTINUE);
+    let next = first.next.clone().expect("a cursor");
+    let rest = try_scan(
+        &e,
+        NS,
+        b"",
+        Some(&next),
+        Some(first.generation),
+        10,
+        32 << 20,
+    )
+    .expect("the continuation answers");
+    assert_eq!(
+        (rest.rows.len(), rest.continuation),
+        (2, wire::SCAN_EXHAUSTED)
+    );
+    let keys: Vec<Vec<u8>> = first
+        .rows
+        .iter()
+        .chain(&rest.rows)
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert_eq!(keys, (0u8..5).map(|i| vec![b'k', i]).collect::<Vec<_>>());
+    assert!(first
+        .rows
+        .iter()
+        .chain(&rest.rows)
+        .all(|(_, v)| *v == value));
+}
+
+fn read_request(dataset: [u8; 16], keys: &[&[u8]]) -> Vec<u8> {
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset,
+            guard: unguarded(),
+        },
+    )
+    .unwrap();
+    for key in keys {
+        w.put_pod_tail(wire::tag::ADDRESS, &wire::AddressRec { namespace: NS }, key)
+            .unwrap();
+    }
+    w.as_bytes().to_vec()
+}
+
+fn scan_head(dataset: [u8; 16], flags: u32, generation: u64) -> wire::ScanHead {
+    wire::ScanHead {
+        dataset,
+        namespace: NS,
+        flags,
+        max_rows: 10,
+        generation,
+        max_bytes: u64::MAX,
+    }
+}
+
+#[test]
+fn a_read_or_scan_over_the_input_budget_is_refused() {
+    let read = read_request(DATASET, &[b"k"]);
+    let tight = Engine::new(DATASET, ATOMIC, AUTHORITY, read.len());
+    assert!(
+        tight.read(&read, || 1, Reply::with_capacity).is_ok(),
+        "exactly the budget is accepted"
+    );
+    let longer = read_request(DATASET, &[b"k", b"l"]);
+    let refused = tight.read(&longer, || 1, Reply::with_capacity).err();
+    assert!(is_invalid(&refused.expect("refused")));
+    let scan = scan_request(&scan_head(DATASET, 0, 0), b"", None);
+    let tight = Engine::new(DATASET, ATOMIC, AUTHORITY, scan.len());
+    assert!(
+        scan_page(&tight, &scan).is_ok(),
+        "exactly the budget is accepted"
+    );
+    let longer = scan_request(&scan_head(DATASET, 0, 0), &[b'p'; 64], None);
+    assert!(is_invalid(
+        &scan_page(&tight, &longer).err().expect("refused")
+    ));
+}
+
+#[test]
+fn a_read_or_scan_for_another_dataset_is_refused() {
+    let e = engine();
+    seed(&e, &[b"k"]);
+    let read = read_request([1; 16], &[b"k"]);
+    let refused = e.read(&read, || 1, Reply::with_capacity).err();
+    assert!(is_invalid(&refused.expect("refused")));
+    let scan = scan_request(&scan_head([1; 16], 0, 0), b"", None);
+    assert!(is_invalid(&scan_page(&e, &scan).err().expect("refused")));
+}
+
+#[test]
+fn a_continued_scan_that_allows_change_pages_across_a_moved_generation() {
+    let e = engine();
+    seed(&e, &[b"a", b"b"]);
+    let page = scan(&e, b"", None, 1);
+    let mut next = candidate(2, 1, vec![put(b"z", b"z")]);
+    next.slot = 1;
+    assert_eq!(code(&e, &next, 101), wire::COMMIT_APPLIED);
+    let pinned = wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_GENERATION | wire::SCAN_FLAG_ALLOW_CHANGE;
+    let live = scan_page(
+        &e,
+        &scan_request(
+            &scan_head(DATASET, pinned, page.generation),
+            b"",
+            Some(b"a"),
+        ),
+    )
+    .expect("answers");
+    assert_eq!(live.code, wire::SCAN_PAGE, "allow_change is never stale");
+    assert_eq!(
+        live.rows
+            .iter()
+            .map(|(k, _)| k.as_slice())
+            .collect::<Vec<_>>(),
+        vec![&b"b"[..], b"z"]
+    );
+    assert_eq!(live.generation, page.generation + 1);
+    // With allow_change a cursor needs no generation.
+    let unpinned = wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_ALLOW_CHANGE;
+    assert!(scan_page(
+        &e,
+        &scan_request(&scan_head(DATASET, unpinned, 0), b"", Some(b"a"))
+    )
+    .is_ok());
+    // A flag bit the wire does not define is a malformed request.
+    assert!(scan_page(&e, &scan_request(&scan_head(DATASET, 8, 0), b"", None)).is_err());
+}
+
+#[test]
+fn a_prefixed_scan_keeps_its_lookahead_under_a_tight_byte_budget() {
+    let e = engine();
+    // Empty values: the key `pp` costs exactly the prefix length, so max_bytes 2 holds one row and the page
+    // must still see that more remain.
+    let puts = [&b"pp"[..], b"ppa", b"ppb"]
+        .iter()
+        .map(|k| put(k, b""))
+        .collect();
+    assert_eq!(code(&e, &candidate(1, 1, puts), 100), wire::COMMIT_APPLIED);
+    let page = try_scan(&e, NS, b"pp", None, None, 10, 2).expect("answers");
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(
+        (page.continuation, page.next.as_deref()),
+        (wire::SCAN_CONTINUE, Some(&b"pp"[..])),
+        "no false exhaustion"
+    );
+    let (mut seen, mut after, mut generation) = (vec![], None::<Vec<u8>>, None);
+    loop {
+        let page = try_scan(&e, NS, b"pp", after.as_deref(), generation, 10, 3).expect("page");
+        generation = Some(page.generation);
+        seen.extend(page.rows.into_iter().map(|(k, _)| k));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, vec![b"pp".to_vec(), b"ppa".to_vec(), b"ppb".to_vec()]);
+}
+
+#[test]
+fn a_delete_only_commit_advances_the_generation_of_its_namespace() {
+    let e = engine();
+    seed(&e, &[b"a", b"b"]);
+    let before = scan(&e, b"", None, 10).generation;
+    let mut delete = candidate(2, 1, vec![Mutation::Delete(NS, b"a".to_vec())]);
+    delete.slot = 1;
+    assert_eq!(code(&e, &delete, 101), wire::COMMIT_APPLIED);
+    assert_eq!(scan(&e, b"", None, 10).generation, before + 1);
+    let mut range = candidate(3, 1, vec![Mutation::Range(NS, b"".to_vec(), 1)]);
+    range.slot = 2;
+    assert_eq!(code(&e, &range, 102), wire::COMMIT_APPLIED);
+    let after = scan(&e, b"", None, 10);
+    assert_eq!(
+        after.generation,
+        before + 2,
+        "a range delete advances it too"
+    );
+    assert!(
+        after.rows.is_empty(),
+        "the emptied namespace reads as empty"
     );
 }

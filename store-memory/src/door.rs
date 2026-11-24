@@ -20,9 +20,6 @@ use crate::migrate;
 /// (`input_budget_bytes`) and a 1.5.x bag, whose other keys the store drops and states back through CONFIG.
 pub(crate) const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
-const OUT_MAX: u64 = 16 << 20;
-
 /// One instance: a fresh dataset, never persisted.
 pub struct MemoryStore {
     engine: Engine,
@@ -39,12 +36,26 @@ fn answer<T: Pod>(tag: u16, record: &T) -> Result<Reply, Fail> {
 
 /// 16 random bytes that are not all zero (a zero identity reads as absent).
 fn identity(h: &Host) -> Result<[u8; 16], Fail> {
-    loop {
-        let id = h.random::<16>()?;
+    nonzero(|| Ok(h.random::<16>()?))
+}
+
+/// How many draws [`nonzero`] takes before it gives up: a working source repeats an all-zero draw with
+/// probability 2^-128 per draw, so only a broken one reaches this.
+const IDENTITY_DRAWS: usize = 4;
+
+/// The first draw that is not all zero. A source that keeps answering zeros fails the open instead of
+/// spinning in it forever.
+fn nonzero(mut draw: impl FnMut() -> Result<[u8; 16], Fail>) -> Result<[u8; 16], Fail> {
+    for _ in 0..IDENTITY_DRAWS {
+        let id = draw()?;
         if id != [0; 16] {
             return Ok(id);
         }
     }
+    Err(Fail::failed_because(
+        busbar_plugin_abi::fail::failed::F_INTERNAL,
+        "the host's random source answered only zeros",
+    ))
 }
 
 impl Open for MemoryStore {
@@ -76,7 +87,7 @@ impl Open for MemoryStore {
         // What this store holds is lost when the process ends: `FB_EPHEMERAL`, and `info` answers DUR_EPHEMERAL.
         d.facts(store::FB_EPHEMERAL)
             .schema(SETTINGS_SCHEMA)
-            .max_out(OUT_MAX);
+            .max_out(crate::engine::OUT_MAX as u64);
     }
 }
 
@@ -117,3 +128,7 @@ impl Store for MemoryStore {
 }
 
 busbar_plugin_abi::plugin!(Store, MemoryStore, former_names: "memory");
+
+#[cfg(test)]
+#[path = "tests/door_tests.rs"]
+mod tests;

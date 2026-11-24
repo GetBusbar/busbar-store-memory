@@ -24,6 +24,11 @@ fn key(i: u64) -> [u8; 9] {
 
 /// Commit `i` of a rolling window: put record `i`, delete record `i - 1`.
 fn rolling(i: u64) -> Reply {
+    request(i, true)
+}
+
+/// Commit `i`: put record `i` when `put`, then delete record `i - 1`.
+fn request(i: u64, put: bool) -> Reply {
     let mut request = Reply::new();
     request
         .put_pod(
@@ -54,11 +59,17 @@ fn rolling(i: u64) -> Reply {
         key_len,
         exact_length: 0,
     };
-    let mut put = key(i).to_vec();
-    put.extend_from_slice(&[0xA5; 256]);
-    request
-        .put_pod_tail(wire::tag::MUTATION, &mutation(wire::MUTATION_PUT, 9), &put)
-        .unwrap();
+    if put {
+        let mut record = key(i).to_vec();
+        record.extend_from_slice(&[0xA5; 256]);
+        request
+            .put_pod_tail(
+                wire::tag::MUTATION,
+                &mutation(wire::MUTATION_PUT, 9),
+                &record,
+            )
+            .unwrap();
+    }
     request
         .put_pod_tail(
             wire::tag::MUTATION,
@@ -129,5 +140,27 @@ fn a_commit_costs_the_same_after_many_commits() {
     assert!(
         late <= early * 8,
         "the fastest commit after 19,000 took {late:?}, against {early:?} at the start"
+    );
+}
+
+#[test]
+fn a_namespace_its_deletes_empty_is_dropped_with_its_table() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    apply(&engine, 1);
+    // Commit 2 only deletes record 1, the namespace's last record.
+    let done = engine
+        .commit(request(2, false).as_bytes(), [2; 32], || 2)
+        .unwrap();
+    assert_eq!(done.code, wire::COMMIT_APPLIED);
+    let state = engine.guard().unwrap();
+    assert!(
+        !state.records.contains_key(&NS),
+        "an emptied namespace keeps no table, so its peak capacity is released"
+    );
+    assert!(state.get(NS, &key(1)).is_none());
+    assert_eq!(
+        state.generation(NS).unwrap(),
+        2,
+        "the delete still advanced it"
     );
 }

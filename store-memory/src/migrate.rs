@@ -34,8 +34,22 @@ fn kind_of(value: &Value) -> &'static str {
         Value::Bool(_) => "a boolean",
         Value::Number(_) => "a number",
         Value::String(_) => "a string",
-        _ => "an array",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+        Value::Null => "null",
     }
+}
+
+/// The budget a JSON number names, when it is a whole number: the schema's `integer`, which also admits a
+/// whole number written with a fraction or an exponent (`4096.0`, `1e3`). A budget past the address space
+/// saturates: it bounds nothing a request can reach. Negative numbers and fractions answer `None` or 0.
+fn whole(value: &Value) -> Option<usize> {
+    let n = match value.as_u64() {
+        Some(n) => n,
+        // `as` saturates: a negative whole number becomes 0 (refused), one past u64 becomes u64::MAX.
+        None => value.as_f64().filter(|f| f.fract() == 0.0)? as u64,
+    };
+    Some(usize::try_from(n).unwrap_or(usize::MAX))
 }
 
 /// Reads the settings object and validates its input budget. Blank input and `null` use the defaults.
@@ -60,9 +74,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<(usize, Map<String, Value>), Fail> {
         }
     };
     let budget = match object.get(BUDGET_KEY) {
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
+        Some(value) => whole(value)
             .filter(|n| *n > 0)
             .ok_or_else(|| config(format!("{BUDGET_KEY} must be a positive integer")))?,
         None => usize::MAX,

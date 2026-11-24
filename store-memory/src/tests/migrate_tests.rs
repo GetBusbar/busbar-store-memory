@@ -90,6 +90,14 @@ fn a_bad_bag_is_refused_as_config_naming_what_was_wrong() {
             br#"{"input_budget_bytes":1.5}"#,
             "input_budget_bytes must be a positive integer",
         ),
+        (
+            br#"{"input_budget_bytes":-1.0}"#,
+            "input_budget_bytes must be a positive integer",
+        ),
+        (
+            br#"{"input_budget_bytes":null}"#,
+            "input_budget_bytes must be a positive integer",
+        ),
     ] {
         let fail = settle(bag).expect_err("refused");
         assert_eq!(
@@ -100,4 +108,33 @@ fn a_bad_bag_is_refused_as_config_naming_what_was_wrong() {
         );
         assert!(fail.text().contains(reason), "{}: {}", reason, fail.text());
     }
+}
+
+#[test]
+fn a_whole_number_budget_in_any_json_spelling_is_the_schemas_integer() {
+    // The schema's `integer` admits a whole number written with a fraction or an exponent, so open does too.
+    for (bag, budget) in [
+        (&br#"{"input_budget_bytes":4096.0}"#[..], 4096),
+        (br#"{"input_budget_bytes":1e3}"#, 1000),
+        // Past the address space a budget bounds nothing a request can reach: it saturates.
+        (
+            br#"{"input_budget_bytes":18446744073709551616}"#,
+            usize::MAX,
+        ),
+    ] {
+        let settled = settle(bag).expect("a whole number is a budget");
+        assert_eq!(settled.budget, budget, "{}", String::from_utf8_lossy(bag));
+    }
+}
+
+#[test]
+fn a_dropped_key_is_named_escaped_so_it_cannot_forge_a_log_line() {
+    let settled = settle(b"{\"a\\nWARN forged\\u001b[31m\":1}").expect("converts");
+    assert_eq!(settled.removed.len(), 1);
+    let reported = &settled.removed[0];
+    assert!(
+        !reported.contains('\n') && !reported.contains('\u{1b}'),
+        "the key is escaped: {reported}"
+    );
+    assert!(reported.contains("a\\nWARN forged"), "{reported}");
 }
