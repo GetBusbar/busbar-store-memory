@@ -278,7 +278,8 @@ impl Engine {
             .map_err(|_| Fail::failed(failed::F_UNAVAILABLE))
     }
 
-    fn admit(&self, request: &[u8]) -> Result<(), Fail> {
+    /// Refuses a request longer than `input_budget_bytes`, before any work is done on it.
+    pub(crate) fn admit(&self, request: &[u8]) -> Result<(), Fail> {
         if request.len() > self.budget {
             return Err(invalid("request exceeds the configured input_budget_bytes"));
         }
@@ -566,8 +567,9 @@ impl Engine {
         } else {
             Verdict::Applied
         };
-        // Step 5: copy what the store will keep and reserve its room (all that can fail), then write the slot
-        // record and apply, neither of which can fail. Only an applied verdict has mutations to apply.
+        // Step 5: copy what the store will keep and reserve its room, then write the slot record (whose own
+        // reservation is the last thing that can fail, before anything is applied) and apply, which cannot fail.
+        // Only an applied verdict has mutations to apply.
         let mutations: &[Mut<'_>] = if verdict == Verdict::Applied {
             &c.mutations
         } else {

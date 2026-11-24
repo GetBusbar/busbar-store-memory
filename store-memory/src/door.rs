@@ -102,6 +102,8 @@ impl Store for MemoryStore {
 
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
         let done = cand.with(|bytes| {
+            // An over-budget candidate is refused before the host hashes any of it.
+            self.engine.admit(bytes)?;
             // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate
             // is the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
             let digest = h.digest(Hash::Sha256, bytes)?;

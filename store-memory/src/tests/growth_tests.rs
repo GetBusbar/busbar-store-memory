@@ -164,3 +164,32 @@ fn a_namespace_its_deletes_empty_is_dropped_with_its_table() {
         "the delete still advanced it"
     );
 }
+
+#[test]
+fn an_exhausted_generation_refuses_the_commit_and_changes_nothing() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    apply(&engine, 1);
+    {
+        let mut state = engine.guard().unwrap();
+        let generations = state.records.get_mut(&wire::GENERATION_NS).unwrap();
+        let generation = generations.get_mut(NS.as_slice()).unwrap();
+        generation.copy_from_slice(&u64::MAX.to_le_bytes());
+    }
+    let fail = engine
+        .commit(rolling(2).as_bytes(), [2; 32], || 2)
+        .err()
+        .expect("the counter cannot advance");
+    assert_eq!(fail.code(), refused::R_INVALID);
+    let state = engine.guard().unwrap();
+    assert_eq!(
+        state.generation(NS).unwrap(),
+        u64::MAX,
+        "never wrapped to 0"
+    );
+    assert!(state.get(NS, &key(1)).is_some(), "the delete did not apply");
+    assert!(state.get(NS, &key(2)).is_none(), "the put did not apply");
+    assert!(
+        state.slot_row(WRITER, 2).is_none(),
+        "no verdict was recorded"
+    );
+}

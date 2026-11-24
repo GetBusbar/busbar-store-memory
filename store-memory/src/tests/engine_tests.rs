@@ -1194,3 +1194,192 @@ fn a_delete_only_commit_advances_the_generation_of_its_namespace() {
         "the emptied namespace reads as empty"
     );
 }
+
+/// Two rows that fill the answer to its last byte, a third after them: NEXT (for the second row's 64-byte key)
+/// no longer fits, so the page gives the second row back and ends at the first, whose cursor does fit.
+#[test]
+fn a_page_gives_back_its_last_row_when_the_cursor_would_not_fit() {
+    use busbar_plugin_abi::records::record_size;
+    let row =
+        |key: usize, value: usize| record_size(size_of::<wire::RowRec>() + key + value).unwrap();
+    let done = record_size(size_of::<wire::ScanDone>()).unwrap();
+    let long_key = vec![b'b'; 64];
+    let second = 8 << 20;
+    // The first row takes exactly what the head and the second row leave.
+    let first = (1..).find(|v| done + row(1, *v) + row(64, second) == crate::engine::OUT_MAX);
+    let first = first.expect("an exact fill exists");
+    assert!(
+        done + row(1, first) + row(64, second) + record_size(64).unwrap() > crate::engine::OUT_MAX
+    );
+    let e = engine();
+    for (seq, (key, len)) in [
+        (b"a".to_vec(), first),
+        (long_key.clone(), second),
+        (b"c".to_vec(), 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = candidate(seq as u8, seq as u64 + 1, vec![put(&key, &vec![0x5A; len])]);
+        assert_eq!(code(&e, &c, 100), wire::COMMIT_APPLIED);
+    }
+    let page = try_scan(&e, NS, b"", None, None, 2, u64::MAX).expect("a page, not a failure");
+    assert_eq!(
+        page.rows.len(),
+        1,
+        "the second row went back for the cursor"
+    );
+    assert_eq!(
+        (page.continuation, page.next.as_deref()),
+        (wire::SCAN_CONTINUE, Some(&b"a"[..]))
+    );
+    let rest =
+        try_scan(&e, NS, b"", Some(b"a"), Some(page.generation), 2, u64::MAX).expect("continues");
+    assert_eq!(
+        rest.rows.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        vec![long_key, b"c".to_vec()]
+    );
+    assert_eq!(rest.continuation, wire::SCAN_EXHAUSTED);
+}
+
+fn guarded(flags: u32, not_before: u64, before: u64) -> wire::TimeGuard {
+    wire::TimeGuard {
+        flags,
+        _r: 0,
+        not_before,
+        before,
+    }
+}
+
+#[test]
+fn a_time_guard_with_an_undefined_flag_is_malformed_and_a_disabled_bound_is_ignored() {
+    let e = engine();
+    seed(&e, &[b"k"]);
+    let mut w = Reply::new();
+    w.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: DATASET,
+            guard: guarded(4, 0, 0),
+        },
+    )
+    .unwrap();
+    assert!(e.read(w.as_bytes(), || 100, Reply::with_capacity).is_err());
+    let mut c = candidate(2, 1, vec![put(b"x", b"y")]);
+    c.slot = 1;
+    c.guard = guarded(4, 0, 0);
+    assert!(try_commit(&e, &c, 100).is_err());
+    c.guard = unguarded();
+    assert_eq!(
+        code(&e, &c, 100),
+        wire::COMMIT_APPLIED,
+        "the malformed send recorded nothing"
+    );
+    // Bounds whose flags are clear bound nothing.
+    let open = read_at(&e, NS, &[b"k"], guarded(0, u64::MAX, 0), 100);
+    assert_eq!(open, Some(vec![Some(b"k".to_vec())]));
+}
+
+#[test]
+fn metric_records_in_a_read_or_scan_are_skipped() {
+    use busbar_plugin_abi::records::tag::METRIC;
+    let e = engine();
+    seed(&e, &[b"k"]);
+    let mut w = Reply::new();
+    w.put(METRIC, b"m").unwrap();
+    w.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: DATASET,
+            guard: unguarded(),
+        },
+    )
+    .unwrap();
+    w.put(METRIC, b"m").unwrap();
+    w.put_pod_tail(
+        wire::tag::ADDRESS,
+        &wire::AddressRec { namespace: NS },
+        b"k",
+    )
+    .unwrap();
+    assert!(e.read(w.as_bytes(), || 100, Reply::with_capacity).is_ok());
+    let mut w = Reply::new();
+    w.put_pod(wire::tag::SCAN_HEAD, &scan_head(DATASET, 0, 0))
+        .unwrap();
+    w.put(METRIC, b"m").unwrap();
+    w.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+    w.put(METRIC, b"m").unwrap();
+    let page = scan_page(&e, w.as_bytes()).expect("a page");
+    assert_eq!(page.rows, vec![(b"k".to_vec(), b"k".to_vec())]);
+}
+
+/// The bytes of a request `build` writes.
+fn records(build: impl FnOnce(&mut Reply)) -> Vec<u8> {
+    let mut w = Reply::new();
+    build(&mut w);
+    w.as_bytes().to_vec()
+}
+
+#[test]
+fn a_malformed_read_or_scan_stream_is_refused() {
+    let e = engine();
+    let head = wire::ReadHead {
+        dataset: DATASET,
+        guard: unguarded(),
+    };
+    let reads = [
+        ("no head", records(|_| {})),
+        (
+            "an address before the head",
+            records(|w| {
+                w.put_pod_tail(
+                    wire::tag::ADDRESS,
+                    &wire::AddressRec { namespace: NS },
+                    b"k",
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "a stray tag among the addresses",
+            records(|w| {
+                w.put_pod(wire::tag::READ_HEAD, &head).unwrap();
+                w.put(wire::tag::SCAN_PREFIX, b"k").unwrap();
+            }),
+        ),
+        (
+            "an address shorter than its namespace",
+            records(|w| {
+                w.put_pod(wire::tag::READ_HEAD, &head).unwrap();
+                w.put(wire::tag::ADDRESS, b"short").unwrap();
+            }),
+        ),
+    ];
+    for (case, request) in reads {
+        assert!(
+            e.read(&request, || 100, Reply::with_capacity).is_err(),
+            "{case}"
+        );
+    }
+    let scans = [
+        (
+            "no prefix",
+            records(|w| {
+                w.put_pod(wire::tag::SCAN_HEAD, &scan_head(DATASET, 0, 0))
+                    .unwrap();
+            }),
+        ),
+        (
+            "a cursor the flags do not announce",
+            records(|w| {
+                w.put_pod(wire::tag::SCAN_HEAD, &scan_head(DATASET, 0, 0))
+                    .unwrap();
+                w.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+                w.put(wire::tag::SCAN_AFTER, b"a").unwrap();
+            }),
+        ),
+    ];
+    for (case, request) in scans {
+        assert!(scan_page(&e, &request).is_err(), "{case}");
+    }
+}
