@@ -138,3 +138,30 @@ fn a_dropped_key_is_named_escaped_so_it_cannot_forge_a_log_line() {
     );
     assert!(reported.contains("a\\nWARN forged"), "{reported}");
 }
+
+/// B1 (STORE-ATOMIC, lane 1A): `open` refuses an input budget below the store's declared `max_out` (the one commit
+/// bound core sizes a commit by, 16 MiB), R_CONFIG naming both numbers. `max_out` itself opens, and so does the
+/// default: no `input_budget_bytes` is no budget (`usize::MAX`), a 1.5.x bag settles to no budget too.
+#[test]
+fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open() {
+    let max_out = crate::engine::OUT_MAX;
+    assert_eq!(max_out, 16 << 20, "the declared max_out");
+    let below = budget_floor(max_out - 1);
+    assert!(below.is_err(), "a budget one byte under max_out is refused");
+    let fail = below.expect_err("asserted above");
+    assert_eq!(fail.code(), busbar_plugin_abi::fail::refused::R_CONFIG);
+    assert_eq!(
+        fail.text(),
+        "input_budget_bytes 16777215 is below this store's max_out 16777216: core sizes one commit up to \
+         max_out, so a smaller input budget would refuse it; set input_budget_bytes to at least 16777216 or omit it"
+    );
+    assert!(budget_floor(max_out).is_ok(), "a budget of max_out opens");
+    for bag in [&b""[..], b"null", b"{}", br#"{"token":"x"}"#] {
+        let settled = settle(bag).expect("accepted");
+        assert!(
+            budget_floor(settled.budget).is_ok(),
+            "the default budget opens: {}",
+            String::from_utf8_lossy(bag)
+        );
+    }
+}

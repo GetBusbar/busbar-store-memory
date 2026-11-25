@@ -61,6 +61,7 @@ fn nonzero(mut draw: impl FnMut() -> Result<[u8; 16], Fail>) -> Result<[u8; 16],
 impl Open for MemoryStore {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let settled = config.with(migrate::settle)?;
+        migrate::budget_floor(settled.budget)?;
         for line in &settled.removed {
             h.log(busbar_plugin_abi::host::level::WARN, line);
         }
