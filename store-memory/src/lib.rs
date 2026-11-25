@@ -16,6 +16,9 @@ mod migrate;
 pub use door::{MemoryStore, PLUGIN};
 
 #[cfg(test)]
+#[path = "tests/crash_tests.rs"]
+mod crash_tests;
+#[cfg(test)]
 #[path = "tests/engine_tests.rs"]
 mod engine_tests;
 #[cfg(test)]
