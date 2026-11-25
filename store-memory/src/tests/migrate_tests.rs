@@ -31,13 +31,14 @@ fn a_1_5_5_token_is_dropped_without_resolving_or_disclosing_its_value() {
 #[test]
 fn every_1_5_5_key_goes_with_one_report_line_each_and_the_budget_stays() {
     // 1.5.5 never read the bag, so every key but the one 1.6 reads is dropped, not only `token`.
-    let settled =
-        settle(br#"{"token":"x","input_budget_bytes":4096,"other":{"nested":"secret-sentinel"}}"#)
-            .expect("converts");
-    assert_eq!(settled.budget, 4096);
+    let settled = settle(
+        br#"{"token":"x","input_budget_bytes":33554432,"other":{"nested":"secret-sentinel"}}"#,
+    )
+    .expect("converts");
+    assert_eq!(settled.budget, 33554432);
     assert_eq!(
         canonical(&settled),
-        serde_json::json!({"input_budget_bytes": 4096})
+        serde_json::json!({"input_budget_bytes": 33554432})
     );
     let mut lines = settled.removed.clone();
     lines.sort();
@@ -164,4 +165,45 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
             String::from_utf8_lossy(bag)
         );
     }
+}
+
+/// u1 (designer 1, STORE-ATOMIC-POINTS 21:44): a 1.5.x bag's budget under `max_out` is dropped at settle with its log
+/// line, so an upgraded config always opens. A bag carrying a key 1.6 drops is a 1.5.x bag; its budget at or above
+/// `max_out` stays (above), one under it goes with one line naming the key and both numbers, and the bag settles to
+/// no budget, which the floor opens. A current bag's budget under `max_out` is not dropped: `open` refuses it (B1).
+#[test]
+fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens() {
+    let settled = settle(br#"{"token":"x","input_budget_bytes":4096}"#).expect("converts");
+    assert_eq!(
+        settled.budget,
+        usize::MAX,
+        "the 1.5.x bag's budget under max_out is dropped"
+    );
+    assert_eq!(canonical(&settled), serde_json::json!({}));
+    let mut lines = settled.removed.clone();
+    lines.sort();
+    assert_eq!(
+        lines,
+        vec![
+            "removed settings.input_budget_bytes: 4096 is below this store's max_out 16777216, so the upgraded \
+             bag keeps no input budget"
+                .to_owned(),
+            line("token"),
+        ]
+    );
+    assert!(
+        budget_floor(settled.budget).is_ok(),
+        "the upgraded bag opens"
+    );
+    let again = settle(settled.canonical.as_deref().expect("converted")).expect("accepted");
+    assert_eq!(again.canonical, None, "the settled bag is a fixed point");
+    // One byte under max_out goes too; max_out itself stays.
+    let under = settle(br#"{"token":"x","input_budget_bytes":16777215}"#).expect("converts");
+    assert_eq!(under.budget, usize::MAX);
+    let at = settle(br#"{"token":"x","input_budget_bytes":16777216}"#).expect("converts");
+    assert_eq!(at.budget, 16777216);
+    // A current bag keeps what it says, and open's floor refuses it.
+    let current = settle(br#"{"input_budget_bytes":4096}"#).expect("accepted");
+    assert_eq!(current.budget, 4096);
+    assert!(budget_floor(current.budget).is_err());
 }
