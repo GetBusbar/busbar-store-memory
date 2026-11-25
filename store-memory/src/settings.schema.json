@@ -6,8 +6,10 @@
     "input_budget_bytes": {
       "type": "integer",
       "minimum": 1,
-      "description": "The most request bytes one read, scan or commit accepts; omitted uses host admission."
+      "description": "The most request bytes one read, scan or commit accepts; omitted uses host admission. A current bag states at least 16777216, this store's max_out (core sizes one commit up to it); a 1.5.x bag's budget below it is dropped on open."
     }
   },
+  "if": {"propertyNames": {"const": "input_budget_bytes"}},
+  "then": {"properties": {"input_budget_bytes": {"minimum": 16777216}}},
   "description": "Every other key is a 1.5.x leftover (1.5.5 never read the bag): `open` drops it and states the canonical bag back."
 }

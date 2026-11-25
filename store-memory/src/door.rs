@@ -80,8 +80,10 @@ impl Open for MemoryStore {
     }
 
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        // No endpoint: the store dials nothing.
-        migrate::parse(config).map(drop)
+        // No endpoint: the store dials nothing. k1: the same settle and floor `open` runs, so `--validate` refuses
+        // what `open` refuses.
+        let settled = migrate::settle(config)?;
+        migrate::budget_floor(settled.budget)
     }
 
     fn describe(d: &mut Describe<'_>) {

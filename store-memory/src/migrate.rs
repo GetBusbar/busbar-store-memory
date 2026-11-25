@@ -5,7 +5,8 @@
 //! on every load path. The memory store is ephemeral: it has no data, so no marker to read and nothing newer
 //! than itself to refuse. Its migration is the settings bag rule: 1.5.5 never read the bag, so every key a 1.5.x
 //! config carries (`token` and any other) is dropped, with one report line each naming the key and never its
-//! value; the only setting 1.6 reads is `input_budget_bytes`. A bag that already is canonical answers nothing
+//! value; the only setting 1.6 reads is `input_budget_bytes`, and a 1.5.x bag's budget under `max_out` is
+//! dropped too, with its line, so an upgraded config always opens (u1). A bag that already is canonical answers nothing
 //! (`Settled::canonical` is `None`), so a second `open` of the returned CONFIG is a fixed point.
 
 use busbar_plugin_abi::fail::{refused, Fail};
@@ -101,7 +102,7 @@ pub(crate) fn budget_floor(budget: usize) -> Result<(), Fail> {
 
 /// Retains the canonical setting and reports the name of each legacy key removed on open.
 pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
-    let (budget, mut object) = parse(bytes)?;
+    let (mut budget, mut object) = parse(bytes)?;
     let mut removed = Vec::new();
     object.retain(|key, _| {
         if key == BUDGET_KEY {
@@ -113,6 +114,18 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
         ));
         false
     });
+    // u1 (designer 1, STORE-ATOMIC-POINTS): a bag carrying a key 1.6 drops is a 1.5.x bag. Its budget under
+    // `max_out` is dropped with its line, so an upgraded config always opens; a current bag keeps what it says and
+    // `budget_floor` refuses it.
+    let max_out = crate::engine::OUT_MAX;
+    if !removed.is_empty() && budget < max_out {
+        object.remove(BUDGET_KEY);
+        removed.push(format!(
+            "removed settings.{BUDGET_KEY}: {budget} is below this store's max_out {max_out}, so the upgraded bag \
+             keeps no input budget"
+        ));
+        budget = usize::MAX;
+    }
     let canonical = if removed.is_empty() {
         None
     } else {
