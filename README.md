@@ -29,7 +29,9 @@ and there is nothing older to convert or refuse. Slot rows live beside the recor
 Configured under `memory` or its canonical name `busbar-store-memory`.
 
 Blank settings, `null` and `{}` use host resource admission. The optional positive `input_budget_bytes`
-setting is the most request bytes one `read`, `scan` or `commit` accepts. No secret references are required.
+setting is the most request bytes one `read`, `scan` or `commit` accepts. It may not be below the store's
+`max_out` (16777216, 16 MiB): core sizes one commit up to that bound, so `open` refuses a smaller budget as
+config, naming both numbers. No secret references are required.
 
 The store converts its own settings in `open` on every load path (boot, reload, admin install): a bag
 written by 1.5.5 was never read, so every key in it except `input_budget_bytes` is dropped with one log line

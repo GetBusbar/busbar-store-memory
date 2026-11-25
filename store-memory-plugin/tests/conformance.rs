@@ -62,10 +62,10 @@ fn a_1_5_5_token_bag_settles_to_the_empty_bag() {
 fn every_1_5_5_key_is_dropped_and_the_budget_is_kept() {
     suites::migrate(
         &PLUGIN,
-        br#"{"token":"x","other":{"n":1},"input_budget_bytes":4096}"#,
+        br#"{"token":"x","other":{"n":1},"input_budget_bytes":33554432}"#,
         FakeNeeds::new(),
         MigrateExpect::Settled {
-            config: Some(br#"{"input_budget_bytes":4096}"#),
+            config: Some(br#"{"input_budget_bytes":33554432}"#),
             core_cfg: &[],
         },
     );
