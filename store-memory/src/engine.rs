@@ -514,7 +514,29 @@ impl Engine {
     /// `commit`: STORE-TRANSACTIONS §2.5 M1, one atomic transaction over the one lock; the answer is its
     /// COMMITTED record. `fp` is the candidate's fingerprint (the digest of the request bytes), `now` the
     /// store's own UTC, read once the lock is held.
+    ///
+    /// The locked section is this store's one native write (`FB_ATOMIC_COMMIT`): every judgement and every
+    /// reservation comes before its first in-place write, nothing after that can fail, and no other entry sees the
+    /// state between two of its writes. A [`Cut`] armed by the native conformance subject cuts the commit before
+    /// it (nothing applied) or after it (all applied, the answer lost).
     pub(crate) fn commit(
+        &self,
+        req: &[u8],
+        fp: [u8; 32],
+        now: impl FnOnce() -> u64,
+    ) -> Result<wire::Committed, Fail> {
+        let mut cut = Cut::take(self.dataset);
+        if cut.here() {
+            return Err(cut_off());
+        }
+        let committed = self.commit_locked(req, fp, now)?;
+        if cut.here() {
+            return Err(cut_off());
+        }
+        Ok(committed)
+    }
+
+    fn commit_locked(
         &self,
         req: &[u8],
         fp: [u8; 32],
@@ -689,6 +711,67 @@ impl Engine {
             }
         }
         Ok(answer(verdict.code()))
+    }
+}
+
+/// Crash injection for the native conformance subject (M17, `Subject::interrupt_next_commit`): a test arms the NEXT
+/// commit on one dataset to be cut after a number of its native writes, as a killed process cuts it. Outside
+/// `cfg(test)` nothing can arm one and every commit runs whole.
+pub(crate) struct Cut(Option<usize>);
+
+impl Cut {
+    /// The cut armed for this dataset's next commit; taking it disarms it.
+    pub(crate) fn take(dataset: [u8; 16]) -> Self {
+        #[cfg(test)]
+        let armed = cut::take(dataset);
+        #[cfg(not(test))]
+        let armed = {
+            let _ = dataset;
+            None
+        };
+        Self(armed)
+    }
+
+    /// The commit is about to make its next native write (after its last one: to answer). Whether it is cut here,
+    /// every write the cut was armed with having been made.
+    pub(crate) fn here(&mut self) -> bool {
+        match &mut self.0 {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// A commit cut by [`Cut`]: the answer is lost, as a killed process loses it.
+fn cut_off() -> Fail {
+    Fail::failed_because(
+        failed::F_UNAVAILABLE,
+        "the commit was cut by the test's crash injection",
+    )
+}
+
+/// The armed cuts, per dataset (tests only).
+#[cfg(test)]
+pub(crate) mod cut {
+    use std::sync::{Mutex, PoisonError};
+
+    static ARMED: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
+
+    /// Arms `dataset`'s next commit to be cut after `writes` of its native writes.
+    pub(crate) fn arm(dataset: [u8; 16], writes: usize) {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        armed.retain(|(at, _)| *at != dataset);
+        armed.push((dataset, writes));
+    }
+
+    pub(super) fn take(dataset: [u8; 16]) -> Option<usize> {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = armed.iter().position(|(at, _)| *at == dataset)?;
+        Some(armed.swap_remove(at).1)
     }
 }
 

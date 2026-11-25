@@ -31,6 +31,12 @@ impl Subject for Native {
     fn jump_clock(&self, _seconds: u64) -> bool {
         false
     }
+    /// Arms the engine's own cut for this dataset's next commit. The restart is the same instance: an in-process
+    /// cut leaves the dataset in the process, which is the only place an ephemeral store's data lives.
+    fn interrupt_next_commit(&self, writes: usize) -> bool {
+        crate::engine::cut::arm(self.0.backend.info().dataset.0, writes);
+        true
+    }
 }
 
 /// Every cut point of one commit is tried: before the locked section and after it, then the commit that runs
