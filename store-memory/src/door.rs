@@ -7,7 +7,7 @@
 //! touch only process memory, so each chain ends in its first poll and runs inline.
 
 use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{record_size, settled, Full, Out, Pod, Reply, Writer};
@@ -85,7 +85,11 @@ impl Open for MemoryStore {
 
     fn describe(d: &mut Describe<'_>) {
         // What this store holds is lost when the process ends: `FB_EPHEMERAL`, and `info` answers DUR_EPHEMERAL.
-        d.facts(store::FB_EPHEMERAL)
+        // `FB_ATOMIC_COMMIT` (M17): `Engine::commit` runs under the one mutex that covers every namespace; the
+        // slot judgement, every fence, the guard and every predicate are judged before anything is written, room
+        // is reserved before the slot row, and applying cannot fail, so one commit applies whole or not at all.
+        // `max_out` is also the per-instance commit bound core sizes a commit by (12b; >= 256 KiB).
+        d.facts(store::FB_EPHEMERAL | store::FB_ATOMIC_COMMIT)
             .schema(SETTINGS_SCHEMA)
             .max_out(crate::engine::OUT_MAX as u64);
     }
@@ -106,7 +110,8 @@ impl Store for MemoryStore {
             self.engine.admit(bytes)?;
             // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate
             // is the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
-            let digest = h.digest(Hash::Sha256, bytes)?;
+            let mut digest = Digest::empty();
+            h.digest_into(Hash::Sha256, bytes, &mut digest)?;
             let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
                 Fail::failed_because(
                     busbar_plugin_abi::fail::failed::F_INTERNAL,

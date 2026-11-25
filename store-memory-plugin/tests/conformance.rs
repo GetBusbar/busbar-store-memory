@@ -19,11 +19,14 @@ fn the_store_suite_holds_for_this_plugin() {
     suites::store(&PLUGIN, b"{}", FakeNeeds::new());
 }
 
+/// The budget is above the commit bound the store declares (`max_out`, 16 MiB: INTERFACE-MOVE row 12b, S5 (a)):
+/// core sizes a commit up to that bound, and the suite's M17 `atomic` case commits a candidate that fills it, so a
+/// budget under it would refuse a commit core is entitled to send.
 #[test]
 fn the_store_suite_holds_with_an_input_budget() {
     suites::store(
         &PLUGIN,
-        br#"{"input_budget_bytes":1048576}"#,
+        br#"{"input_budget_bytes":33554432}"#,
         FakeNeeds::new(),
     );
 }
