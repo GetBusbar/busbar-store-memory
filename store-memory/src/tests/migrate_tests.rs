@@ -207,3 +207,48 @@ fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens(
     assert_eq!(current.budget, 4096);
     assert!(budget_floor(current.budget).is_err());
 }
+
+/// Golden: the canonical bag's exact bytes (number lexemes verbatim, dropped keys gone). Must pass before and
+/// after the JSON stack swap.
+#[test]
+fn the_canonical_bag_bytes_are_pinned() {
+    for (bag, want) in [
+        (
+            &br#"{"zz":0,"input_budget_bytes":1e12}"#[..],
+            &br#"{"input_budget_bytes":1e12}"#[..],
+        ),
+        (
+            br#"{"token":"x","input_budget_bytes":18446744073709551617}"#,
+            br#"{"input_budget_bytes":18446744073709551617}"#,
+        ),
+        (
+            br#"{"input_budget_bytes":4194304000.0,"b":[1,2],"a":{}}"#,
+            br#"{"input_budget_bytes":4194304000.0}"#,
+        ),
+    ] {
+        let settled = settle(bag).expect("converts");
+        assert_eq!(
+            settled.canonical.as_deref(),
+            Some(want),
+            "{}",
+            String::from_utf8_lossy(bag)
+        );
+    }
+    let settled = settle(br#"{"x":1}"#).expect("converts");
+    assert_eq!(settled.canonical.as_deref(), Some(&b"{}"[..]));
+}
+
+/// JSON-STANDARD: the plugin's JSON is `busbar_plugin_abi::json`; serde_json is a test oracle only.
+#[test]
+fn serde_json_is_not_a_normal_dependency() {
+    let manifest = include_str!("../../Cargo.toml");
+    let normal = manifest
+        .split("[dependencies]")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("a [dependencies] table");
+    assert!(
+        !normal.contains("serde_json"),
+        "serde_json is in [dependencies]; use busbar_plugin_abi::json"
+    );
+}
