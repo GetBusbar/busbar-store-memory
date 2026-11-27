@@ -29,6 +29,11 @@ fn rolling(i: u64) -> Reply {
 
 /// Commit `i`: put record `i` when `put`, then delete record `i - 1`.
 fn request(i: u64, put: bool) -> Reply {
+    mutations(i, put.then_some(i), Some(i - 1))
+}
+
+/// Commit `i` (its slot and seq): put record `put`, then delete record `delete`, each when named.
+fn mutations(i: u64, put: Option<u64>, delete: Option<u64>) -> Reply {
     let mut request = Reply::new();
     request
         .put_pod(
@@ -59,8 +64,8 @@ fn request(i: u64, put: bool) -> Reply {
         key_len,
         exact_length: 0,
     };
-    if put {
-        let mut record = key(i).to_vec();
+    if let Some(put) = put {
+        let mut record = key(put).to_vec();
         record.extend_from_slice(&[0xA5; 256]);
         request
             .put_pod_tail(
@@ -70,13 +75,15 @@ fn request(i: u64, put: bool) -> Reply {
             )
             .unwrap();
     }
-    request
-        .put_pod_tail(
-            wire::tag::MUTATION,
-            &mutation(wire::MUTATION_DELETE, 9),
-            &key(i - 1),
-        )
-        .unwrap();
+    if let Some(delete) = delete {
+        request
+            .put_pod_tail(
+                wire::tag::MUTATION,
+                &mutation(wire::MUTATION_DELETE, 9),
+                &key(delete),
+            )
+            .unwrap();
+    }
     request.put(wire::tag::RESULT, b"result").unwrap();
     request
 }
@@ -163,6 +170,46 @@ fn a_namespace_its_deletes_empty_is_dropped_with_its_table() {
         2,
         "the delete still advanced it"
     );
+}
+
+/// W-RETAINED (engine PT2 cause F): a table its deletes thin gives its capacity back, not only one they empty.
+/// A backlog of `PEAK` records drains to `KEPT`. The namespace never empties, so it keeps its table. Its
+/// capacity follows what it holds (at most 8x `KEPT`). It does not stay at the peak's for the life of the
+/// process.
+#[test]
+fn a_table_its_deletes_thin_gives_its_capacity_back() {
+    const PEAK: u64 = 4_096;
+    const KEPT: u64 = 8;
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    let commit = |i: u64, put: Option<u64>, delete: Option<u64>| {
+        let done = engine
+            .commit(mutations(i, put, delete).as_bytes(), [i as u8; 32], || i)
+            .unwrap();
+        assert_eq!(done.code, wire::COMMIT_APPLIED);
+    };
+    for i in 1..=PEAK {
+        commit(i, Some(i), None);
+    }
+    let peak = engine.guard().unwrap().records[&NS].capacity();
+    assert!(
+        peak >= PEAK as usize,
+        "{PEAK} records fit a table of {peak}"
+    );
+    for i in 1..=(PEAK - KEPT) {
+        commit(PEAK + i, None, Some(i));
+    }
+    let state = engine.guard().unwrap();
+    let table = &state.records[&NS];
+    assert_eq!(table.len(), KEPT as usize);
+    assert!(
+        table.capacity() <= 8 * KEPT as usize,
+        "a table holding {} records keeps a capacity of {} (its peak was {peak})",
+        table.len(),
+        table.capacity()
+    );
+    for kept in (PEAK - KEPT + 1)..=PEAK {
+        assert!(state.get(NS, &key(kept)).is_some(), "record {kept} is kept");
+    }
 }
 
 #[test]
