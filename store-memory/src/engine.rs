@@ -704,9 +704,17 @@ impl Engine {
             }
         }
         // A namespace its deletes emptied is dropped, so its table's peak capacity goes back and a later scan
-        // or range delete walks nothing. Removal never allocates; an absent table reads as an empty one.
+        // or range delete walks nothing. Removal never allocates; an absent table reads as an empty one. One
+        // its deletes only thinned gives back what it no longer holds (`thin`).
         for ns in put_counts.keys() {
-            if state.records.get(ns).is_some_and(|table| table.is_empty()) {
+            let emptied = match state.records.get_mut(ns) {
+                Some(table) => {
+                    thin(table);
+                    table.is_empty()
+                }
+                None => false,
+            };
+            if emptied {
                 state.records.remove(ns);
             }
         }
@@ -773,6 +781,24 @@ pub(crate) mod cut {
         let at = armed.iter().position(|(at, _)| *at == dataset)?;
         Some(armed.swap_remove(at).1)
     }
+}
+
+/// W-RETAINED (engine PT2 cause F): a table its deletes left at most a quarter full is rebuilt at twice what it
+/// holds. A delete frees a record's value, but the table keeps its bucket array, so a namespace whose backlog
+/// peaked once held that peak for the life of the process. The records move (their values are not copied).
+/// The rebuild is paid for by the deletes that made the slack: the next one needs the table to fall to a
+/// quarter of the new capacity. If the smaller table cannot be reserved, the table stays as it is. This is no
+/// bound on what a table may hold. An empty table is the caller's to drop.
+fn thin(table: &mut Table) {
+    if table.is_empty() || table.len() > table.capacity() / 4 {
+        return;
+    }
+    let mut smaller = Table::default();
+    if smaller.try_reserve(table.len().saturating_mul(2)).is_err() {
+        return;
+    }
+    smaller.extend(table.drain());
+    *table = smaller;
 }
 
 /// One FENCE or PREDICATE against the pre-mutation state (a condition on `GENERATION_NS` names the namespace
