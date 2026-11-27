@@ -20,15 +20,13 @@ crate-type = ["rlib"]
 # DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-sdk = { workspace = true }
-# The settings bag is JSON; `open` reads and canonicalizes it.
-serde_json = { workspace = true }
+# The settings bag is JSON; `open` reads and canonicalizes it with the SDK's facade (RULE JSON-STANDARD).
+busbar-plugin-sdk = { workspace = true, features = ["json"] }
 foldhash = { workspace = true }
 
 [dev-dependencies]
+# A test oracle only: not in the image.
+serde_json = { workspace = true }
 jsonschema = { workspace = true }
-
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Q24 proves freed-byte wiping with the shipped allocator and both scanner controls.
-tikv-jemallocator = { workspace = true }
+# The allocation watch (`ffi::test_watch`) the Q24 wipe proofs run under; dev-only, never in the image.
+busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
