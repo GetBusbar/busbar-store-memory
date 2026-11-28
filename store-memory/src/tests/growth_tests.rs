@@ -224,8 +224,7 @@ fn an_exhausted_generation_refuses_the_commit_and_changes_nothing() {
     }
     let fail = engine
         .commit(rolling(2).as_bytes(), [2; 32], || 2)
-        .err()
-        .expect("the counter cannot advance");
+        .expect_err("the counter cannot advance");
     assert_eq!(fail.code(), refused::R_INVALID);
     let state = engine.guard().unwrap();
     assert_eq!(
