@@ -150,7 +150,7 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
     let below = budget_floor(max_out - 1);
     assert!(below.is_err(), "a budget one byte under max_out is refused");
     let fail = below.expect_err("asserted above");
-    assert_eq!(fail.code(), busbar_plugin_abi::fail::refused::R_CONFIG);
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::refused::R_CONFIG);
     assert_eq!(
         fail.text(),
         "input_budget_bytes 16777215 is below this store's max_out 16777216: core sizes one commit up to \

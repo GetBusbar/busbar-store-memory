@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the memory store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). Every method hands
+//! THE KIND IMPL: the memory store on the store kind (`busbar_plugin_sdk::Store`, IF §8.1). Every method hands
 //! the request bytes, the host's clock and (for `commit`) the candidate's fingerprint to the [`Engine`] and
 //! returns its answer in a `Reply` allocated once at the answer's size. The store never NEEDs: its operations
 //! touch only process memory, so each chain ends in its first poll and runs inline.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{record_size, settled, Full, Out, Pod, Reply, Writer};
-use busbar_plugin_abi::{store, Store};
+use busbar_plugin_sdk::fail::Fail;
+use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{record_size, settled, Full, Out, Pod, Reply, Writer};
+use busbar_plugin_sdk::{store, Store};
 
 use crate::engine::Engine;
 use crate::migrate;
@@ -53,7 +53,7 @@ fn nonzero(mut draw: impl FnMut() -> Result<[u8; 16], Fail>) -> Result<[u8; 16],
         }
     }
     Err(Fail::failed_because(
-        busbar_plugin_abi::fail::failed::F_INTERNAL,
+        busbar_plugin_sdk::fail::failed::F_INTERNAL,
         "the host's random source answered only zeros",
     ))
 }
@@ -63,7 +63,7 @@ impl Open for MemoryStore {
         let settled = config.with(migrate::settle)?;
         migrate::budget_floor(settled.budget)?;
         for line in &settled.removed {
-            h.log(busbar_plugin_abi::host::level::WARN, line);
+            h.log(busbar_plugin_sdk::host::level::WARN, line);
         }
         let engine = Engine::new(identity(h)?, identity(h)?, identity(h)?, settled.budget);
         Ok(MemoryStore {
@@ -117,7 +117,7 @@ impl Store for MemoryStore {
             h.digest_into(Hash::Sha256, bytes, &mut digest)?;
             let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
                 Fail::failed_because(
-                    busbar_plugin_abi::fail::failed::F_INTERNAL,
+                    busbar_plugin_sdk::fail::failed::F_INTERNAL,
                     "the host's SHA-256 is not 32 bytes",
                 )
             })?;
@@ -137,7 +137,7 @@ impl Store for MemoryStore {
     }
 }
 
-busbar_plugin_abi::plugin!(Store, MemoryStore, former_names: "memory");
+busbar_plugin_sdk::plugin!(Store, MemoryStore, former_names: "memory");
 
 #[cfg(test)]
 #[path = "tests/door_tests.rs"]

@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+# The memory store's conformance data (busbar.conformance.cases/1), run by `busbar-plugin-conformance` against the
+# built image in CI. Converted from store-memory-plugin/tests/conformance.rs (see the MR inventory).
+format = "busbar.conformance.cases/1"
+kind = "store"
+
+[image]
+former_names = ["memory"]
+
+[[open]]
+name = "an input budget one byte under max_out is refused as config at open"
+settings = { input_budget_bytes = 16777215 }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+text = "max_out 16777216"
+
+[[open]]
+name = "check refuses an input budget one byte under max_out"
+settings = { input_budget_bytes = 16777215 }
+call = "check"
+expect = "config"
+code = "R_CONFIG"
+text = "max_out 16777216"
+
+[[open]]
+name = "check accepts an input budget of max_out"
+settings = { input_budget_bytes = 16777216 }
+call = "check"
+expect = "ok"
+
+[[store]]
+name = "the store suite holds for the empty bag"
+settings = {}
+
+# The budget is above the commit bound the store declares (max_out, 16 MiB): the suite's atomic case commits a
+# candidate that fills it.
+[[store]]
+name = "the store suite holds with an input budget"
+settings = { input_budget_bytes = 33554432 }
+
+[[migrate]]
+name = "an empty bag is canonical and a fixed point"
+bag = {}
+[migrate.expect.settled]
+core_cfg = []
+
+[[migrate]]
+name = "a 1.5.5 token bag settles to the empty bag"
+bag = { token = "x" }
+[migrate.expect.settled]
+config = {}
+core_cfg = []
+
+[[migrate]]
+name = "every 1.5.5 key is dropped and the budget is kept"
+bag = { token = "x", other = { n = 1 }, input_budget_bytes = 33554432 }
+[migrate.expect.settled]
+config = { input_budget_bytes = 33554432 }
+core_cfg = []
+
+[[migrate]]
+name = "a bad budget is refused as config"
+bag = { input_budget_bytes = 0 }
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a 1.5.5 bag's budget under max_out is dropped and the bag opens"
+bag = { token = "x", input_budget_bytes = 4096 }
+[migrate.expect.settled]
+config = {}
+core_cfg = []

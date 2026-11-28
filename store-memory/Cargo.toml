@@ -17,18 +17,16 @@ workspace = true
 # which exports the same header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # The settings bag is JSON; `open` reads and canonicalizes it.
 serde_json = { workspace = true }
 foldhash = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
-# The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true, features = ["test-seal"] }
 
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -5,7 +5,7 @@
 //! caller's no-effect failure path, not an actual OS allocation denial.
 
 use super::*;
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::records::Reply;
 use std::cell::Cell;
 
 thread_local! {

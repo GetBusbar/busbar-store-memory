@@ -6,9 +6,9 @@
 //! decoded with them. `now` is the argument a test sets.
 
 use crate::engine::{Engine, PHYSICAL_VERSION};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::store as wire;
 
 const DATASET: [u8; 16] = [7; 16];
 const ATOMIC: [u8; 16] = [6; 16];
@@ -1199,7 +1199,7 @@ fn a_delete_only_commit_advances_the_generation_of_its_namespace() {
 /// no longer fits, so the page gives the second row back and ends at the first, whose cursor does fit.
 #[test]
 fn a_page_gives_back_its_last_row_when_the_cursor_would_not_fit() {
-    use busbar_plugin_abi::records::record_size;
+    use busbar_plugin_sdk::records::record_size;
     let row =
         |key: usize, value: usize| record_size(size_of::<wire::RowRec>() + key + value).unwrap();
     let done = record_size(size_of::<wire::ScanDone>()).unwrap();
@@ -1282,7 +1282,7 @@ fn a_time_guard_with_an_undefined_flag_is_malformed_and_a_disabled_bound_is_igno
 
 #[test]
 fn metric_records_in_a_read_or_scan_are_skipped() {
-    use busbar_plugin_abi::records::tag::METRIC;
+    use busbar_plugin_sdk::records::tag::METRIC;
     let e = engine();
     seed(&e, &[b"k"]);
     let mut w = Reply::new();
@@ -1381,5 +1381,30 @@ fn a_malformed_read_or_scan_stream_is_refused() {
     ];
     for (case, request) in scans {
         assert!(scan_page(&e, &request).is_err(), "{case}");
+    }
+}
+
+/// M17's crash case, on the engine itself: the commit's one native write (`FB_ATOMIC_COMMIT`) is cut at each of its
+/// two cut points through the engine's own `Cut`. Before the write nothing is applied (the retry applies it fresh, at
+/// its own time); after it everything is applied and only the answer is lost (the retry replays the recorded verdict
+/// at the first time). A dataset of its own, so no other test's commit takes the armed cut.
+#[test]
+fn a_commit_cut_at_either_native_write_point_leaves_none_or_all_of_it() {
+    use crate::engine::cut;
+    use busbar_plugin_sdk::fail::failed;
+    const CUT: [u8; 16] = [0xC1; 16];
+    for (writes, retry_observed_at) in [(0usize, 200u64), (1usize, 100u64)] {
+        let e = Engine::new(CUT, ATOMIC, AUTHORITY, usize::MAX);
+        let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
+        c.dataset = CUT;
+        cut::arm(CUT, writes);
+        let lost = try_commit(&e, &c, 100).expect_err("the cut commit's answer is lost");
+        assert_eq!(lost.code(), failed::F_UNAVAILABLE, "writes {writes}");
+        let retried = commit(&e, &c, 200);
+        assert_eq!(
+            (retried.code, retried.observed_at),
+            (wire::COMMIT_APPLIED, retry_observed_at),
+            "writes {writes}"
+        );
     }
 }

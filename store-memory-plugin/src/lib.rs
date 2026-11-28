@@ -20,5 +20,5 @@ pub use busbar_store_memory::{MemoryStore, PLUGIN};
 // from the SDK's macro, so this crate writes no `unsafe` and forbids it.
 #[cfg(feature = "dropped-in")]
 mod export {
-    busbar_plugin_abi::export!(busbar_store_memory::PLUGIN);
+    busbar_plugin_sdk::export!(busbar_store_memory::PLUGIN);
 }

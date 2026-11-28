@@ -20,13 +20,13 @@
 use std::collections::BinaryHeap;
 use std::sync::{Mutex, MutexGuard};
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::kinds::store::plumbing::{
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
 };
-use busbar_plugin_abi::records::{record_size, tag, Rec, RecErr, Records, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::records::{record_size, tag, Rec, RecErr, Records, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::store as wire;
 use foldhash::HashMap;
 
 /// `InfoRec.physical_version`: the memory store has one physical format, the STORE-TRANSACTIONS r39 one (the
@@ -780,10 +780,6 @@ pub(crate) mod cut {
 fn condition_holds(state: &State, c: &Cond<'_>) -> bool {
     slot::holds(c.tag, c.expected, state.get(c.namespace, c.key))
 }
-
-#[cfg(all(test, target_os = "linux"))]
-#[path = "tests/custody_tests.rs"]
-mod custody_tests;
 
 #[cfg(test)]
 #[path = "tests/allocation_tests.rs"]

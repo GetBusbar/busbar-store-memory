@@ -7,7 +7,7 @@
 //! the store to the opposite: the state after 20,000 commits is the state after 10, and so is the cost.
 
 use super::*;
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::records::Reply;
 use std::time::{Duration, Instant};
 
 const DATASET: [u8; 16] = [1; 16];

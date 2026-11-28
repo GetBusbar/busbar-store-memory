@@ -9,7 +9,7 @@
 //! dropped too, with its line, so an upgraded config always opens (u1). A bag that already is canonical answers nothing
 //! (`Settled::canonical` is `None`), so a second `open` of the returned CONFIG is a fixed point.
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{refused, Fail};
 use serde_json::{Map, Value};
 
 /// The only setting this store reads.
