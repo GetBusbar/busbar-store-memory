@@ -238,7 +238,7 @@ fn the_canonical_bag_bytes_are_pinned() {
     assert_eq!(settled.canonical.as_deref(), Some(&b"{}"[..]));
 }
 
-/// JSON-STANDARD: the plugin's JSON is `busbar_plugin_abi::json`; serde_json is a test oracle only.
+/// JSON-STANDARD: the plugin's JSON is `busbar_plugin_sdk::json`; serde_json is a test oracle only.
 #[test]
 fn serde_json_is_not_a_normal_dependency() {
     let manifest = include_str!("../../Cargo.toml");
@@ -249,6 +249,6 @@ fn serde_json_is_not_a_normal_dependency() {
         .expect("a [dependencies] table");
     assert!(
         !normal.contains("serde_json"),
-        "serde_json is in [dependencies]; use busbar_plugin_abi::json"
+        "serde_json is in [dependencies]; use busbar_plugin_sdk::json"
     );
 }

@@ -808,6 +808,10 @@ fn condition_holds(state: &State, c: &Cond<'_>) -> bool {
 }
 
 #[cfg(test)]
+#[path = "tests/custody_tests.rs"]
+mod custody_tests;
+
+#[cfg(test)]
 #[path = "tests/allocation_tests.rs"]
 mod allocation_tests;
 

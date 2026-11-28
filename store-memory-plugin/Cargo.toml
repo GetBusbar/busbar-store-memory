@@ -13,7 +13,7 @@ workspace = true
 
 [lib]
 # cdylib: the DROPPED-IN image, exporting `busbar_plugin`.
-# rlib: what the tests link.
+# rlib: what a busbar build that links this plugin as a row links.
 crate-type = ["cdylib", "rlib"]
 
 [features]

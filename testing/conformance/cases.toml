@@ -7,6 +7,9 @@ kind = "store"
 [image]
 former_names = ["memory"]
 
+[describe]
+name = "busbar-store-memory"
+
 [[open]]
 name = "an input budget one byte under max_out is refused as config at open"
 settings = { input_budget_bytes = 16777215 }
