@@ -845,13 +845,19 @@ fn a_continued_scan_whose_generation_moved_is_stale_unless_it_allows_change() {
     assert_eq!(stale.generation, page.generation + 1);
     // A continuation with a cursor but no generation, and a zero page, are refused.
     assert!(is_invalid(
-        &try_scan(&e, NS, b"", Some(b"a"), None, 10, u64::MAX).expect_err("refused")
+        &try_scan(&e, NS, b"", Some(b"a"), None, 10, u64::MAX)
+            .err()
+            .expect("refused")
     ));
     assert!(is_invalid(
-        &try_scan(&e, NS, b"", None, None, 0, u64::MAX).expect_err("refused")
+        &try_scan(&e, NS, b"", None, None, 0, u64::MAX)
+            .err()
+            .expect("refused")
     ));
     assert!(is_invalid(
-        &try_scan(&e, NS, b"", None, None, 10, 0).expect_err("refused")
+        &try_scan(&e, NS, b"", None, None, 10, 0)
+            .err()
+            .expect("refused")
     ));
 }
 
@@ -871,7 +877,9 @@ fn the_byte_budget_never_gives_a_false_exhaustion_or_an_oversized_page() {
     );
     // One row larger than the whole budget: nothing can be paged, so the scan is refused, not "exhausted".
     assert!(is_invalid(
-        &try_scan(&e, NS, b"", None, None, 10, 3).expect_err("refused")
+        &try_scan(&e, NS, b"", None, None, 10, 3)
+            .err()
+            .expect("refused")
     ));
 }
 
@@ -1080,7 +1088,7 @@ fn a_read_or_scan_over_the_input_budget_is_refused() {
     );
     let longer = scan_request(&scan_head(DATASET, 0, 0), &[b'p'; 64], None);
     assert!(is_invalid(
-        &scan_page(&tight, &longer).expect_err("refused")
+        &scan_page(&tight, &longer).err().expect("refused")
     ));
 }
 
@@ -1092,7 +1100,7 @@ fn a_read_or_scan_for_another_dataset_is_refused() {
     let refused = e.read(&read, || 1, Reply::with_capacity).err();
     assert!(is_invalid(&refused.expect("refused")));
     let scan = scan_request(&scan_head([1; 16], 0, 0), b"", None);
-    assert!(is_invalid(&scan_page(&e, &scan).expect_err("refused")));
+    assert!(is_invalid(&scan_page(&e, &scan).err().expect("refused")));
 }
 
 #[test]
