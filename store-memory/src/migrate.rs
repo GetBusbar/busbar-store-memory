@@ -122,7 +122,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             key.escape_debug()
         ));
         if let Some(members) = object.as_object_mut() {
-            members.remove(key.as_str());
+            members.remove(&key);
         }
     }
     // u1 (designer 1, STORE-ATOMIC-POINTS): a bag carrying a key 1.6 drops is a 1.5.x bag. Its budget under
@@ -131,7 +131,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
     let max_out = crate::engine::OUT_MAX;
     if !removed.is_empty() && budget < max_out {
         if let Some(members) = object.as_object_mut() {
-            members.remove(BUDGET_KEY);
+            members.remove(&BUDGET_KEY);
         }
         removed.push(format!(
             "removed settings.{BUDGET_KEY}: {budget} is below this store's max_out {max_out}, so the upgraded bag \
