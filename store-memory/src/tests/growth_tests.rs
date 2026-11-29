@@ -7,7 +7,8 @@
 //! the store to the opposite: the state after 20,000 commits is the state after 10, and so is the cost.
 
 use super::*;
-use busbar_plugin_sdk::records::Reply;
+use busbar_plugin_sdk::records::{Reply, Writer};
+use busbar_plugin_sdk::store as wire;
 use std::time::{Duration, Instant};
 
 const DATASET: [u8; 16] = [1; 16];
@@ -92,7 +93,7 @@ fn apply(engine: &Engine, i: u64) -> Duration {
     let request = rolling(i);
     let started = Instant::now();
     let done = engine
-        .commit(request.as_bytes(), [i as u8; 32], || i)
+        .commit_req(request.as_bytes(), [i as u8; 32], || i)
         .unwrap();
     let took = started.elapsed();
     assert_eq!(done.code, wire::COMMIT_APPLIED);
@@ -156,7 +157,7 @@ fn a_namespace_its_deletes_empty_is_dropped_with_its_table() {
     apply(&engine, 1);
     // Commit 2 only deletes record 1, the namespace's last record.
     let done = engine
-        .commit(request(2, false).as_bytes(), [2; 32], || 2)
+        .commit_req(request(2, false).as_bytes(), [2; 32], || 2)
         .unwrap();
     assert_eq!(done.code, wire::COMMIT_APPLIED);
     let state = engine.guard().unwrap();
@@ -183,7 +184,7 @@ fn a_table_its_deletes_thin_gives_its_capacity_back() {
     let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
     let commit = |i: u64, put: Option<u64>, delete: Option<u64>| {
         let done = engine
-            .commit(mutations(i, put, delete).as_bytes(), [i as u8; 32], || i)
+            .commit_req(mutations(i, put, delete).as_bytes(), [i as u8; 32], || i)
             .unwrap();
         assert_eq!(done.code, wire::COMMIT_APPLIED);
     };
@@ -223,7 +224,7 @@ fn an_exhausted_generation_refuses_the_commit_and_changes_nothing() {
         generation.copy_from_slice(&u64::MAX.to_le_bytes());
     }
     let fail = engine
-        .commit(rolling(2).as_bytes(), [2; 32], || 2)
+        .commit_req(rolling(2).as_bytes(), [2; 32], || 2)
         .expect_err("the counter cannot advance");
     assert_eq!(fail.code(), refused::R_INVALID);
     let state = engine.guard().unwrap();

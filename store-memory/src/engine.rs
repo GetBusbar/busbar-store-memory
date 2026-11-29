@@ -21,12 +21,11 @@ use std::collections::BinaryHeap;
 use std::sync::{Mutex, MutexGuard};
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::kinds::store::plumbing::{
-    self as slot, CommitErr, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
-};
-use busbar_plugin_sdk::records::{record_size, tag, Rec, RecErr, Records, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::store as wire;
+use busbar_plugin_sdk::typed::store::plumbing::{
+    self as slot, CommitSlot, Cond, Judgement, Mut, SlotRow, Verdict,
+};
+use busbar_plugin_sdk::typed::store::{self as wire, room, Read, Rows, Scan, Values};
 use foldhash::HashMap;
 
 /// `InfoRec.physical_version`: the memory store has one physical format, the STORE-TRANSACTIONS r39 one (the
@@ -73,49 +72,10 @@ fn corrupt() -> Fail {
     Fail::failed_because(failed::F_INTERNAL, "memory store state is inconsistent")
 }
 
-/// The next record, skipping the generic `METRIC` records any request may carry.
-fn next<'a>(recs: &mut Records<'a>) -> Result<Option<Rec<'a>>, Fail> {
-    loop {
-        match recs.next_rec() {
-            None => return Ok(None),
-            Some(Err(e)) => return Err(e.into()),
-            Some(Ok(rec)) if rec.tag == tag::METRIC => {}
-            Some(Ok(rec)) => return Ok(Some(rec)),
-        }
-    }
-}
-
-/// The next record, which must carry `want`.
-fn one<'a>(recs: &mut Records<'a>, want: u16) -> Result<Rec<'a>, Fail> {
-    let rec = next(recs)?.ok_or(RecErr::Truncated)?;
-    if rec.tag == want {
-        Ok(rec)
-    } else {
-        Err(RecErr::Unknown(rec.tag).into())
-    }
-}
-
-/// Nothing may follow.
-fn end(recs: &mut Records<'_>) -> Result<(), Fail> {
-    match next(recs)? {
-        None => Ok(()),
-        Some(rec) => Err(RecErr::Unknown(rec.tag).into()),
-    }
-}
-
-/// One ADDRESS of a `read`: its namespace, then its key.
-fn address<'a>(rec: &Rec<'a>) -> Result<(wire::AddressRec, &'a [u8]), Fail> {
-    if rec.tag == wire::tag::ADDRESS {
-        Ok(rec.pod_tail()?)
-    } else {
-        Err(RecErr::Unknown(rec.tag).into())
-    }
-}
-
 /// Whether the observation satisfies the guard; flags outside the two bounds are a malformed request.
 fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
     if guard.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
-        return Err(RecErr::Size.into());
+        return Err(wire::Bad::Malformed.fail());
     }
     let lower = guard.flags & wire::TIME_NOT_BEFORE == 0 || now >= guard.not_before;
     let upper = guard.flags & wire::TIME_BEFORE == 0 || now < guard.before;
@@ -124,7 +84,7 @@ fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool, Fail> {
 
 /// The bytes one answer record with a `body`-byte body takes; a size no buffer holds saturates.
 fn sized(body: usize) -> usize {
-    record_size(body).unwrap_or(usize::MAX)
+    room(body)
 }
 
 fn copy(source: &[u8]) -> Result<Vec<u8>, Fail> {
@@ -165,29 +125,6 @@ fn held(source: &[u8]) -> Result<Value, Fail> {
     let mut value = custody(source.len())?;
     fill(&mut value, source);
     Ok(value)
-}
-
-/// One ROW (`RowRec`, then the key, then the value) assembled at the front of `scratch` and handed to `out`.
-/// `scratch` grows only when a row outgrows it; every byte of it is live, so its drop wipes all of it, on
-/// return and on unwind alike. Not `plumbing::write_row`, whose `memcpy` leaves the value in vector registers
-/// for a panicking writer's unwind to spill (see [`fill`]).
-fn put_row<W: Writer>(
-    out: &mut W,
-    scratch: &mut Value,
-    key: &[u8],
-    value: &[u8],
-) -> Result<(), Fail> {
-    let key_len = u32::try_from(key.len()).map_err(|_| limit())?;
-    let total = key.len().checked_add(value.len()).ok_or_else(limit)?;
-    if scratch.len() < total {
-        *scratch = custody(total)?;
-    }
-    let row = &mut scratch[..total];
-    let (k, v) = row.split_at_mut(key.len());
-    fill(k, key);
-    fill(v, value);
-    out.put_pod_tail(wire::tag::ROW, &wire::RowRec { key_len, _r: 0 }, row)?;
-    Ok(())
 }
 
 fn stage<T>(into: &mut Vec<T>, item: T) -> Result<(), Fail> {
@@ -279,8 +216,8 @@ impl Engine {
     }
 
     /// Refuses a request longer than `input_budget_bytes`, before any work is done on it.
-    pub(crate) fn admit(&self, request: &[u8]) -> Result<(), Fail> {
-        if request.len() > self.budget {
+    pub(crate) fn admit(&self, size: usize) -> Result<(), Fail> {
+        if size > self.budget {
             return Err(invalid("request exceeds the configured input_budget_bytes"));
         }
         Ok(())
@@ -297,12 +234,8 @@ impl Engine {
     }
 
     /// `clock`: the authoritative UTC for the dataset, as its CLOCK record.
-    pub(crate) fn clock(&self, dataset: &[u8], now: u64) -> Result<wire::ClockRec, Fail> {
-        self.bind(
-            dataset
-                .try_into()
-                .map_err(|_| invalid("a dataset is 16 bytes"))?,
-        )?;
+    pub(crate) fn clock(&self, dataset: [u8; 16], now: u64) -> Result<wire::ClockRec, Fail> {
+        self.bind(dataset)?;
         Ok(wire::ClockRec {
             observed_at: now,
             authority: self.authority,
@@ -310,26 +243,22 @@ impl Engine {
     }
 
     /// `read`: READ_DONE, then one VALUE per ADDRESS in order (none when the time guard fails), written to the
-    /// writer `open` makes for the answer's exact size. `now` is read once the lock is held.
-    pub(crate) fn read<W: Writer>(
+    /// answer, reserved at its exact size. `now` is read once the lock is held.
+    pub(crate) fn read(
         &self,
-        req: &[u8],
+        head: &Read<'_>,
         now: impl FnOnce() -> u64,
-        open: impl FnOnce(usize) -> W,
-    ) -> Result<W, Fail> {
-        self.admit(req)?;
-        let mut recs = Records::new(req);
-        let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
+        out: &mut Values,
+    ) -> Result<(), Fail> {
         // Each address, then in its place the value found: a few places on the stack for the usual read, a list
         // for the rest of a longer one.
         let mut few = [([0; 16], None); INLINE_READ_ADDRESSES];
         let mut many: Vec<Place<'_>> = Vec::new();
         let mut count = 0usize;
-        while let Some(rec) = next(&mut recs)? {
-            let (at, key) = address(&rec)?;
+        for (namespace, key) in head.addresses() {
             match few.get_mut(count) {
-                Some(place) => *place = (at.namespace, Some(key)),
-                None => stage(&mut many, (at.namespace, Some(key)))?,
+                Some(place) => *place = (namespace, Some(key)),
+                None => stage(&mut many, (namespace, Some(key)))?,
             }
             count += 1;
         }
@@ -344,55 +273,32 @@ impl Engine {
         };
         let mut room = sized(size_of::<wire::ReadDone>());
         if !permits(&head.guard, now)? {
-            let mut out = open(room);
-            out.put_pod(wire::tag::READ_DONE, &done(wire::READ_TIME_GUARD_FAILED))?;
-            return Ok(out);
+            out.reserve(room);
+            return out.done(&done(wire::READ_TIME_GUARD_FAILED));
         }
         for (namespace, place) in few.iter_mut().take(count).chain(&mut many) {
             *place = place.and_then(|key| state.get(*namespace, key));
             let body = size_of::<wire::ValueRec>() + place.map_or(0, <[u8]>::len);
             room = room.saturating_add(sized(body));
         }
-        let mut out = open(room);
-        out.put_pod(wire::tag::READ_DONE, &done(wire::READ_VALUES))?;
+        out.reserve(room);
+        out.done(&done(wire::READ_VALUES))?;
         for (_, value) in few.iter().take(count).chain(&many) {
-            match *value {
-                Some(value) => {
-                    out.put_pod_tail(wire::tag::VALUE, &wire::ValueRec { found: 1, _r: 0 }, value)?
-                }
-                None => out.put_pod(wire::tag::VALUE, &wire::ValueRec { found: 0, _r: 0 })?,
-            }
+            out.value(*value)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value, and no more than the
-    /// [`OUT_MAX`] answer holds), NEXT when more remain, written to the writer `open` makes for the answer's exact
-    /// size.
-    pub(crate) fn scan<W: Writer>(
-        &self,
-        req: &[u8],
-        open: impl FnOnce(usize) -> W,
-    ) -> Result<W, Fail> {
-        self.admit(req)?;
-        let mut recs = Records::new(req);
-        let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
-        let prefix = one(&mut recs, wire::tag::SCAN_PREFIX)?.body;
-        let after = if head.flags & wire::SCAN_FLAG_AFTER != 0 {
-            Some(one(&mut recs, wire::tag::SCAN_AFTER)?.body)
-        } else {
-            None
-        };
-        end(&mut recs)?;
-        if head.flags
-            & !(wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_GENERATION | wire::SCAN_FLAG_ALLOW_CHANGE)
-            != 0
-        {
-            return Err(RecErr::Size.into());
+    /// [`OUT_MAX`] answer holds), NEXT when more remain, written to the answer, reserved at its exact size.
+    pub(crate) fn scan(&self, head: &Scan<'_>, out: &mut Rows) -> Result<(), Fail> {
+        let (prefix, after) = (head.prefix, head.after);
+        if head.unknown_flags {
+            return Err(wire::Bad::Malformed.fail());
         }
         self.bind(head.dataset)?;
-        let allow_change = head.flags & wire::SCAN_FLAG_ALLOW_CHANGE != 0;
-        let pinned = head.flags & wire::SCAN_FLAG_GENERATION != 0;
+        let allow_change = head.allow_change;
+        let pinned = head.pinned;
         let max_rows = usize::try_from(head.max_rows).unwrap_or(usize::MAX);
         let max_bytes = usize::try_from(head.max_bytes).unwrap_or(usize::MAX);
         if max_rows == 0 || max_bytes == 0 || (!allow_change && after.is_some() && !pinned) {
@@ -404,16 +310,13 @@ impl Engine {
         let generation = state.generation(head.namespace)?;
         let mut room = sized(size_of::<wire::ScanDone>());
         if !allow_change && pinned && head.generation != generation {
-            let mut out = open(room);
-            out.put_pod(
-                wire::tag::SCAN_DONE,
-                &wire::ScanDone {
-                    code: wire::SCAN_STALE,
-                    continuation: wire::SCAN_EXHAUSTED,
-                    generation,
-                },
-            )?;
-            return Ok(out);
+            out.reserve(room);
+            out.done(&wire::ScanDone {
+                code: wire::SCAN_STALE,
+                continuation: wire::SCAN_EXHAUSTED,
+                generation,
+            })?;
+            return Ok(());
         }
         let table = state.records.get(&head.namespace);
         // Keep at most one page and one lookahead. Every distinct key except the empty key costs at
@@ -488,27 +391,23 @@ impl Engine {
         if let Some(last) = cursor {
             room = room.saturating_add(sized(last.len()));
         }
-        let mut out = open(room);
-        out.put_pod(
-            wire::tag::SCAN_DONE,
-            &wire::ScanDone {
-                code: wire::SCAN_PAGE,
-                continuation: if cursor.is_some() {
-                    wire::SCAN_CONTINUE
-                } else {
-                    wire::SCAN_EXHAUSTED
-                },
-                generation,
+        out.reserve(room);
+        out.done(&wire::ScanDone {
+            code: wire::SCAN_PAGE,
+            continuation: if cursor.is_some() {
+                wire::SCAN_CONTINUE
+            } else {
+                wire::SCAN_EXHAUSTED
             },
-        )?;
-        let mut scratch = SecureVec::new();
+            generation,
+        })?;
         for (key, value) in page {
-            put_row(&mut out, &mut scratch, key, value)?;
+            out.row(key, value)?;
         }
         if let Some(last) = cursor {
-            out.put(wire::tag::NEXT, last)?;
+            out.next(last)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// `commit`: STORE-TRANSACTIONS §2.5 M1, one atomic transaction over the one lock; the answer is its
@@ -521,7 +420,7 @@ impl Engine {
     /// it (nothing applied) or after it (all applied, the answer lost).
     pub(crate) fn commit(
         &self,
-        req: &[u8],
+        c: &slot::Commit<'_>,
         fp: [u8; 32],
         now: impl FnOnce() -> u64,
     ) -> Result<wire::Committed, Fail> {
@@ -529,7 +428,7 @@ impl Engine {
         if cut.here() {
             return Err(cut_off());
         }
-        let committed = self.commit_locked(req, fp, now)?;
+        let committed = self.commit_locked(c, fp, now)?;
         if cut.here() {
             return Err(cut_off());
         }
@@ -538,16 +437,10 @@ impl Engine {
 
     fn commit_locked(
         &self,
-        req: &[u8],
+        c: &slot::Commit<'_>,
         fp: [u8; 32],
         now: impl FnOnce() -> u64,
     ) -> Result<wire::Committed, Fail> {
-        self.admit(req)?;
-        let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
-            slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
-            slot::PrepareErr::Allocation => limit(),
-            slot::PrepareErr::Commit(CommitErr::Refused) => invalid("a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0"),
-        })?;
         // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
         self.bind(c.head.id.dataset)?;
         let mut state = self.guard()?;
@@ -814,3 +707,7 @@ mod allocation_tests;
 #[cfg(test)]
 #[path = "tests/growth_tests.rs"]
 mod growth_tests;
+
+#[cfg(test)]
+#[path = "tests/compat_tests.rs"]
+mod compat_tests;

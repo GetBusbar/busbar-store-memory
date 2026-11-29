@@ -170,7 +170,7 @@ fn opened(asked: &mut usize) -> impl FnOnce(usize) -> Reply + '_ {
 
 fn try_commit(e: &Engine, c: &Candidate, now: u64) -> Result<wire::Committed, Fail> {
     let bytes = encode(c);
-    let done = e.commit(&bytes, fp_of(&bytes), || now)?;
+    let done = e.commit_req(&bytes, fp_of(&bytes), || now)?;
     assert_eq!(
         done.authority, AUTHORITY,
         "every answer names the store's authority"
@@ -208,7 +208,7 @@ fn read_at(
     }
     let mut asked = 0;
     let out = e
-        .read(w.as_bytes(), || now, opened(&mut asked))
+        .read_req(w.as_bytes(), || now, opened(&mut asked))
         .expect("the read answers");
     assert_eq!(
         asked,
@@ -306,7 +306,7 @@ fn scan_request(head: &wire::ScanHead, prefix: &[u8], after: Option<&[u8]>) -> V
 /// Runs one raw scan request and decodes its page.
 fn scan_page(e: &Engine, request: &[u8]) -> Result<Page, Fail> {
     let mut asked = 0;
-    let out = e.scan(request, opened(&mut asked))?;
+    let out = e.scan_req(request, opened(&mut asked))?;
     assert_eq!(
         asked,
         out.len(),
@@ -920,10 +920,10 @@ fn info_states_an_ephemeral_dataset_and_clock_answers_the_same_authority() {
     );
     assert_eq!(info.physical_version, PHYSICAL_VERSION);
     assert_eq!(info.durability, wire::DUR_EPHEMERAL);
-    let clock = e.clock(&DATASET, 1234).expect("the clock answers");
+    let clock = e.clock_req(&DATASET, 1234).expect("the clock answers");
     assert_eq!((clock.observed_at, clock.authority), (1234, AUTHORITY));
-    assert!(e.clock(&[1; 16], 1).is_err());
-    assert!(e.clock(&[1; 3], 1).is_err());
+    assert!(e.clock_req(&[1; 16], 1).is_err());
+    assert!(e.clock_req(&[1; 3], 1).is_err());
 }
 
 #[test]
@@ -1074,11 +1074,11 @@ fn a_read_or_scan_over_the_input_budget_is_refused() {
     let read = read_request(DATASET, &[b"k"]);
     let tight = Engine::new(DATASET, ATOMIC, AUTHORITY, read.len());
     assert!(
-        tight.read(&read, || 1, Reply::with_capacity).is_ok(),
+        tight.read_req(&read, || 1, Reply::with_capacity).is_ok(),
         "exactly the budget is accepted"
     );
     let longer = read_request(DATASET, &[b"k", b"l"]);
-    let refused = tight.read(&longer, || 1, Reply::with_capacity).err();
+    let refused = tight.read_req(&longer, || 1, Reply::with_capacity).err();
     assert!(is_invalid(&refused.expect("refused")));
     let scan = scan_request(&scan_head(DATASET, 0, 0), b"", None);
     let tight = Engine::new(DATASET, ATOMIC, AUTHORITY, scan.len());
@@ -1097,7 +1097,7 @@ fn a_read_or_scan_for_another_dataset_is_refused() {
     let e = engine();
     seed(&e, &[b"k"]);
     let read = read_request([1; 16], &[b"k"]);
-    let refused = e.read(&read, || 1, Reply::with_capacity).err();
+    let refused = e.read_req(&read, || 1, Reply::with_capacity).err();
     assert!(is_invalid(&refused.expect("refused")));
     let scan = scan_request(&scan_head([1; 16], 0, 0), b"", None);
     assert!(is_invalid(&scan_page(&e, &scan).err().expect("refused")));
@@ -1264,7 +1264,9 @@ fn a_time_guard_with_an_undefined_flag_is_malformed_and_a_disabled_bound_is_igno
         },
     )
     .unwrap();
-    assert!(e.read(w.as_bytes(), || 100, Reply::with_capacity).is_err());
+    assert!(e
+        .read_req(w.as_bytes(), || 100, Reply::with_capacity)
+        .is_err());
     let mut c = candidate(2, 1, vec![put(b"x", b"y")]);
     c.slot = 1;
     c.guard = guarded(4, 0, 0);
@@ -1302,7 +1304,9 @@ fn metric_records_in_a_read_or_scan_are_skipped() {
         b"k",
     )
     .unwrap();
-    assert!(e.read(w.as_bytes(), || 100, Reply::with_capacity).is_ok());
+    assert!(e
+        .read_req(w.as_bytes(), || 100, Reply::with_capacity)
+        .is_ok());
     let mut w = Reply::new();
     w.put_pod(wire::tag::SCAN_HEAD, &scan_head(DATASET, 0, 0))
         .unwrap();
@@ -1357,7 +1361,7 @@ fn a_malformed_read_or_scan_stream_is_refused() {
     ];
     for (case, request) in reads {
         assert!(
-            e.read(&request, || 100, Reply::with_capacity).is_err(),
+            e.read_req(&request, || 100, Reply::with_capacity).is_err(),
             "{case}"
         );
     }
