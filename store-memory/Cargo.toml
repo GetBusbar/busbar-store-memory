@@ -24,6 +24,11 @@ crate-type = ["rlib"]
 busbar-plugin-sdk = { workspace = true, features = ["json"] }
 foldhash = { workspace = true }
 
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side.
+golden = ["busbar-plugin-sdk/host"]
+
 [dev-dependencies]
 # A test oracle only: not in the image.
 serde_json = { workspace = true }
