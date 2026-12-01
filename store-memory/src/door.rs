@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the memory store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). Every method hands
-//! the request bytes, the host's clock and (for `commit`) the candidate's fingerprint to the [`Engine`] and
-//! returns its answer in a `Reply` allocated once at the answer's size. The store never NEEDs: its operations
-//! touch only process memory, so each chain ends in its first poll and runs inline.
+//! THE KIND IMPL: the memory store on the typed store kind (`busbar_plugin_sdk::typed::store::Store`, IF §8.1). Every
+//! method hands the borrowed request, the host's clock and (for `commit`) the candidate's fingerprint to the
+//! [`Engine`], which answers into the SDK's sinks. The store never NEEDs: its operations touch only process memory,
+//! so each chain ends in its first poll and runs inline.
 
-use busbar_plugin_abi::fail::Fail;
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{record_size, settled, Full, Out, Pod, Reply, Writer};
-use busbar_plugin_abi::{store, Store};
+use busbar_plugin_sdk::host::{level, HostExt};
+use busbar_plugin_sdk::typed::store::{
+    ClockRec, CommitReq, Committed, InfoRec, ReadReq, Rows, ScanReq, Store, Values,
+};
+use busbar_plugin_sdk::typed::{failed, Ctx, Describe, Endpoints, Fail, Full, Plugin, Settled};
 
 use crate::engine::Engine;
 use crate::migrate;
@@ -27,16 +26,9 @@ pub struct MemoryStore {
     canonical: Option<Vec<u8>>,
 }
 
-/// A one-record answer, in a block of exactly its size.
-fn answer<T: Pod>(tag: u16, record: &T) -> Result<Reply, Fail> {
-    let mut reply = Reply::with_capacity(record_size(size_of::<T>()).unwrap_or_default());
-    reply.put_pod(tag, record)?;
-    Ok(reply)
-}
-
 /// 16 random bytes that are not all zero (a zero identity reads as absent).
-fn identity(h: &Host) -> Result<[u8; 16], Fail> {
-    nonzero(|| Ok(h.random::<16>()?))
+fn identity(cx: Ctx<'_>) -> Result<[u8; 16], Fail> {
+    nonzero(|| Ok(cx.services().random::<16>()?))
 }
 
 /// How many draws [`nonzero`] takes before it gives up: a working source repeats an all-zero draw with
@@ -53,91 +45,85 @@ fn nonzero(mut draw: impl FnMut() -> Result<[u8; 16], Fail>) -> Result<[u8; 16],
         }
     }
     Err(Fail::failed_because(
-        busbar_plugin_abi::fail::failed::F_INTERNAL,
+        failed::F_INTERNAL,
         "the host's random source answered only zeros",
     ))
 }
 
-impl Open for MemoryStore {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let settled = config.with(migrate::settle)?;
+impl Plugin for MemoryStore {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
+
+    fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        let settled = migrate::settle(settings)?;
         migrate::budget_floor(settled.budget)?;
         for line in &settled.removed {
-            h.log(busbar_plugin_abi::host::level::WARN, line);
+            cx.services().log(level::WARN, line);
         }
-        let engine = Engine::new(identity(h)?, identity(h)?, identity(h)?, settled.budget);
+        let engine = Engine::new(identity(cx)?, identity(cx)?, identity(cx)?, settled.budget);
         Ok(MemoryStore {
             engine,
             canonical: settled.canonical,
         })
     }
 
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    fn settled(&self, out: &mut Settled<'_, '_>) -> Result<(), Full> {
         match &self.canonical {
-            Some(bag) => settled::config(w, bag),
+            Some(bag) => out.config(bag),
             None => Ok(()),
         }
     }
 
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+    fn check(_cx: Ctx<'static>, settings: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         // No endpoint: the store dials nothing. k1: the same settle and floor `open` runs, so `--validate` refuses
         // what `open` refuses.
-        let settled = migrate::settle(config)?;
+        let settled = migrate::settle(settings)?;
         migrate::budget_floor(settled.budget)
     }
 
     fn describe(d: &mut Describe<'_>) {
-        // What this store holds is lost when the process ends: `FB_EPHEMERAL`, and `info` answers DUR_EPHEMERAL.
-        // `FB_ATOMIC_COMMIT` (M17): `Engine::commit` runs under the one mutex that covers every namespace; the
-        // slot judgement, every fence, the guard and every predicate are judged before anything is written, room
-        // is reserved before the slot row, and applying cannot fail, so one commit applies whole or not at all.
         // `max_out` is also the per-instance commit bound core sizes a commit by (12b; >= 256 KiB).
-        d.facts(store::FB_EPHEMERAL | store::FB_ATOMIC_COMMIT)
-            .schema(SETTINGS_SCHEMA)
-            .max_out(crate::engine::OUT_MAX as u64);
+        d.max_out(crate::engine::OUT_MAX as u64);
     }
 }
 
 impl Store for MemoryStore {
-    async fn read(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
-        req.with(|bytes| self.engine.read(bytes, || h.now_s(), Reply::with_capacity))
+    /// What this store holds is lost when the process ends, and `info` answers DUR_EPHEMERAL.
+    const EPHEMERAL: bool = true;
+    /// M17: `Engine::commit` runs under the one mutex that covers every namespace; the slot judgement, every fence,
+    /// the guard and every predicate are judged before anything is written, room is reserved before the slot row,
+    /// and applying cannot fail, so one commit applies whole or not at all.
+    const ATOMIC_COMMIT: bool = true;
+
+    fn admit(&self, size: usize) -> Result<(), Fail> {
+        self.engine.admit(size)
     }
 
-    async fn scan(&self, _h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
-        req.with(|bytes| self.engine.scan(bytes, Reply::with_capacity))
+    fn info(&self) -> InfoRec {
+        self.engine.info_rec()
     }
 
-    async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
-        let done = cand.with(|bytes| {
-            // An over-budget candidate is refused before the host hashes any of it.
-            self.engine.admit(bytes)?;
-            // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate
-            // is the same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
-            let mut digest = Digest::empty();
-            h.digest_into(Hash::Sha256, bytes, &mut digest)?;
-            let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
-                Fail::failed_because(
-                    busbar_plugin_abi::fail::failed::F_INTERNAL,
-                    "the host's SHA-256 is not 32 bytes",
-                )
-            })?;
-            self.engine.commit(bytes, fp, || h.now_s())
-        })?;
-        answer(store::tag::COMMITTED, &done)
+    async fn read(&self, cx: Ctx<'static>, q: ReadReq, out: &mut Values) -> Result<(), Fail> {
+        q.with(|read| self.engine.read(read, || cx.services().now_s(), out))
     }
 
-    async fn clock(&self, h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {
-        let clock = dataset.with(|bytes| self.engine.clock(bytes, h.now_s()))?;
-        answer(store::tag::CLOCK, &clock)
+    async fn scan(&self, _cx: Ctx<'static>, q: ScanReq, out: &mut Rows) -> Result<(), Fail> {
+        q.with(|scan| self.engine.scan(scan, out))
     }
 
-    fn info(&self, _h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
-        out.put_pod(store::tag::INFO, &self.engine.info_rec())?;
-        Ok(())
+    async fn commit(&self, cx: Ctx<'static>, c: CommitReq) -> Result<Committed, Fail> {
+        // The candidate's fingerprint: the digest of exactly what core sent (an over-budget one was refused
+        // before the host hashed any of it). A retry of the same candidate is the same bytes, so an equal sequence
+        // with an equal fingerprint replays its recorded verdict.
+        let fp = c.fingerprint()?;
+        c.with(|commit| self.engine.commit(commit, fp, || cx.services().now_s()))
+    }
+
+    async fn clock(&self, cx: Ctx<'static>, dataset: [u8; 16]) -> Result<ClockRec, Fail> {
+        self.engine.clock(dataset, cx.services().now_s())
     }
 }
 
-busbar_plugin_abi::plugin!(Store, MemoryStore, former_names: "memory");
+busbar_plugin_sdk::typed_plugin!(Store, MemoryStore, former_names: "memory");
 
 #[cfg(test)]
 #[path = "tests/door_tests.rs"]

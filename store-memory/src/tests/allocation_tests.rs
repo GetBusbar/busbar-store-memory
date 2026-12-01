@@ -5,7 +5,8 @@
 //! caller's no-effect failure path, not an actual OS allocation denial.
 
 use super::*;
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::records::{Reply, Writer};
+use busbar_plugin_sdk::store as wire;
 use std::cell::Cell;
 
 thread_local! {
@@ -102,12 +103,12 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
     for fail_at in 0..3 {
         let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
         let seed = request(0, false);
-        engine.commit(seed.as_bytes(), [8; 32], || 100).unwrap();
+        engine.commit_req(seed.as_bytes(), [8; 32], || 100).unwrap();
         let previous = *engine.guard().unwrap().slot_row(WRITER, 0).unwrap();
         let update = request(1, true);
         let failure = {
             let _refusal = Refusal::after(fail_at);
-            engine.commit(update.as_bytes(), [9; 32], || 101)
+            engine.commit_req(update.as_bytes(), [9; 32], || 101)
         };
         assert_eq!(
             failure.err().map(|fail| fail.code()),
@@ -127,7 +128,9 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
             assert_eq!(retained.observed, previous.observed);
             assert_eq!(retained.verdict, previous.verdict);
         }
-        engine.commit(update.as_bytes(), [9; 32], || 102).unwrap();
+        engine
+            .commit_req(update.as_bytes(), [9; 32], || 102)
+            .unwrap();
         let state = engine.guard().unwrap();
         assert_eq!(state.get(FIRST, b"key"), Some(b"replacement".as_slice()));
         assert_eq!(state.get(SECOND, b"key"), Some(b"added".as_slice()));

@@ -6,9 +6,9 @@
 //! decoded with them. `now` is the argument a test sets.
 
 use crate::engine::{Engine, PHYSICAL_VERSION};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::store as wire;
 
 const DATASET: [u8; 16] = [7; 16];
 const ATOMIC: [u8; 16] = [6; 16];
@@ -170,7 +170,7 @@ fn opened(asked: &mut usize) -> impl FnOnce(usize) -> Reply + '_ {
 
 fn try_commit(e: &Engine, c: &Candidate, now: u64) -> Result<wire::Committed, Fail> {
     let bytes = encode(c);
-    let done = e.commit(&bytes, fp_of(&bytes), || now)?;
+    let done = e.commit_req(&bytes, fp_of(&bytes), || now)?;
     assert_eq!(
         done.authority, AUTHORITY,
         "every answer names the store's authority"
@@ -208,7 +208,7 @@ fn read_at(
     }
     let mut asked = 0;
     let out = e
-        .read(w.as_bytes(), || now, opened(&mut asked))
+        .read_req(w.as_bytes(), || now, opened(&mut asked))
         .expect("the read answers");
     assert_eq!(
         asked,
@@ -306,7 +306,7 @@ fn scan_request(head: &wire::ScanHead, prefix: &[u8], after: Option<&[u8]>) -> V
 /// Runs one raw scan request and decodes its page.
 fn scan_page(e: &Engine, request: &[u8]) -> Result<Page, Fail> {
     let mut asked = 0;
-    let out = e.scan(request, opened(&mut asked))?;
+    let out = e.scan_req(request, opened(&mut asked))?;
     assert_eq!(
         asked,
         out.len(),
@@ -445,7 +445,7 @@ fn slot_fields_outside_the_bounds_are_refused_and_touch_nothing() {
     let mut fenced_with_seq = candidate(3, 1, vec![put(b"k", b"v")]);
     fenced_with_seq.slot = wire::SLOT_SELF_FENCED;
     for c in [over, zero_seq, fenced_with_seq] {
-        let fail = try_commit(&e, &c, 100).err().expect("refused");
+        let fail = try_commit(&e, &c, 100).expect_err("refused");
         assert!(is_invalid(&fail));
     }
     assert_eq!(get(&e, b"k"), None);
@@ -467,7 +467,7 @@ fn a_candidate_for_another_dataset_is_refused() {
     let e = engine();
     let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
     c.dataset = [1; 16];
-    assert!(is_invalid(&try_commit(&e, &c, 100).err().expect("refused")));
+    assert!(is_invalid(&try_commit(&e, &c, 100).expect_err("refused")));
 }
 
 // ---- fences, guard, predicates (M1 steps 3-4) ----
@@ -920,10 +920,10 @@ fn info_states_an_ephemeral_dataset_and_clock_answers_the_same_authority() {
     );
     assert_eq!(info.physical_version, PHYSICAL_VERSION);
     assert_eq!(info.durability, wire::DUR_EPHEMERAL);
-    let clock = e.clock(&DATASET, 1234).expect("the clock answers");
+    let clock = e.clock_req(&DATASET, 1234).expect("the clock answers");
     assert_eq!((clock.observed_at, clock.authority), (1234, AUTHORITY));
-    assert!(e.clock(&[1; 16], 1).is_err());
-    assert!(e.clock(&[1; 3], 1).is_err());
+    assert!(e.clock_req(&[1; 16], 1).is_err());
+    assert!(e.clock_req(&[1; 3], 1).is_err());
 }
 
 #[test]
@@ -937,7 +937,7 @@ fn a_request_over_the_input_budget_is_refused_before_it_is_decoded() {
     );
     let big = candidate(1, 1, vec![put(b"k", &[0; 200])]);
     assert!(is_invalid(
-        &try_commit(&tight, &big, 100).err().expect("refused")
+        &try_commit(&tight, &big, 100).expect_err("refused")
     ));
 }
 
@@ -1074,11 +1074,11 @@ fn a_read_or_scan_over_the_input_budget_is_refused() {
     let read = read_request(DATASET, &[b"k"]);
     let tight = Engine::new(DATASET, ATOMIC, AUTHORITY, read.len());
     assert!(
-        tight.read(&read, || 1, Reply::with_capacity).is_ok(),
+        tight.read_req(&read, || 1, Reply::with_capacity).is_ok(),
         "exactly the budget is accepted"
     );
     let longer = read_request(DATASET, &[b"k", b"l"]);
-    let refused = tight.read(&longer, || 1, Reply::with_capacity).err();
+    let refused = tight.read_req(&longer, || 1, Reply::with_capacity).err();
     assert!(is_invalid(&refused.expect("refused")));
     let scan = scan_request(&scan_head(DATASET, 0, 0), b"", None);
     let tight = Engine::new(DATASET, ATOMIC, AUTHORITY, scan.len());
@@ -1097,7 +1097,7 @@ fn a_read_or_scan_for_another_dataset_is_refused() {
     let e = engine();
     seed(&e, &[b"k"]);
     let read = read_request([1; 16], &[b"k"]);
-    let refused = e.read(&read, || 1, Reply::with_capacity).err();
+    let refused = e.read_req(&read, || 1, Reply::with_capacity).err();
     assert!(is_invalid(&refused.expect("refused")));
     let scan = scan_request(&scan_head([1; 16], 0, 0), b"", None);
     assert!(is_invalid(&scan_page(&e, &scan).err().expect("refused")));
@@ -1199,7 +1199,7 @@ fn a_delete_only_commit_advances_the_generation_of_its_namespace() {
 /// no longer fits, so the page gives the second row back and ends at the first, whose cursor does fit.
 #[test]
 fn a_page_gives_back_its_last_row_when_the_cursor_would_not_fit() {
-    use busbar_plugin_abi::records::record_size;
+    use busbar_plugin_sdk::records::record_size;
     let row =
         |key: usize, value: usize| record_size(size_of::<wire::RowRec>() + key + value).unwrap();
     let done = record_size(size_of::<wire::ScanDone>()).unwrap();
@@ -1264,7 +1264,9 @@ fn a_time_guard_with_an_undefined_flag_is_malformed_and_a_disabled_bound_is_igno
         },
     )
     .unwrap();
-    assert!(e.read(w.as_bytes(), || 100, Reply::with_capacity).is_err());
+    assert!(e
+        .read_req(w.as_bytes(), || 100, Reply::with_capacity)
+        .is_err());
     let mut c = candidate(2, 1, vec![put(b"x", b"y")]);
     c.slot = 1;
     c.guard = guarded(4, 0, 0);
@@ -1282,7 +1284,7 @@ fn a_time_guard_with_an_undefined_flag_is_malformed_and_a_disabled_bound_is_igno
 
 #[test]
 fn metric_records_in_a_read_or_scan_are_skipped() {
-    use busbar_plugin_abi::records::tag::METRIC;
+    use busbar_plugin_sdk::records::tag::METRIC;
     let e = engine();
     seed(&e, &[b"k"]);
     let mut w = Reply::new();
@@ -1302,7 +1304,9 @@ fn metric_records_in_a_read_or_scan_are_skipped() {
         b"k",
     )
     .unwrap();
-    assert!(e.read(w.as_bytes(), || 100, Reply::with_capacity).is_ok());
+    assert!(e
+        .read_req(w.as_bytes(), || 100, Reply::with_capacity)
+        .is_ok());
     let mut w = Reply::new();
     w.put_pod(wire::tag::SCAN_HEAD, &scan_head(DATASET, 0, 0))
         .unwrap();
@@ -1357,7 +1361,7 @@ fn a_malformed_read_or_scan_stream_is_refused() {
     ];
     for (case, request) in reads {
         assert!(
-            e.read(&request, || 100, Reply::with_capacity).is_err(),
+            e.read_req(&request, || 100, Reply::with_capacity).is_err(),
             "{case}"
         );
     }
@@ -1381,5 +1385,30 @@ fn a_malformed_read_or_scan_stream_is_refused() {
     ];
     for (case, request) in scans {
         assert!(scan_page(&e, &request).is_err(), "{case}");
+    }
+}
+
+/// M17's crash case, on the engine itself: the commit's one native write (`FB_ATOMIC_COMMIT`) is cut at each of its
+/// two cut points through the engine's own `Cut`. Before the write nothing is applied (the retry applies it fresh, at
+/// its own time); after it everything is applied and only the answer is lost (the retry replays the recorded verdict
+/// at the first time). A dataset of its own, so no other test's commit takes the armed cut.
+#[test]
+fn a_commit_cut_at_either_native_write_point_leaves_none_or_all_of_it() {
+    use crate::engine::cut;
+    use busbar_plugin_sdk::fail::failed;
+    const CUT: [u8; 16] = [0xC1; 16];
+    for (writes, retry_observed_at) in [(0usize, 200u64), (1usize, 100u64)] {
+        let e = Engine::new(CUT, ATOMIC, AUTHORITY, usize::MAX);
+        let mut c = candidate(1, 1, vec![put(b"k", b"v")]);
+        c.dataset = CUT;
+        cut::arm(CUT, writes);
+        let lost = try_commit(&e, &c, 100).expect_err("the cut commit's answer is lost");
+        assert_eq!(lost.code(), failed::F_UNAVAILABLE, "writes {writes}");
+        let retried = commit(&e, &c, 200);
+        assert_eq!(
+            (retried.code, retried.observed_at),
+            (wire::COMMIT_APPLIED, retry_observed_at),
+            "writes {writes}"
+        );
     }
 }

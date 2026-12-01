@@ -13,7 +13,7 @@ workspace = true
 
 [lib]
 # cdylib: the DROPPED-IN image, exporting `busbar_plugin`.
-# rlib: what the tests link.
+# rlib: what a busbar build that links this plugin as a row links.
 crate-type = ["cdylib", "rlib"]
 
 [features]
@@ -26,11 +26,11 @@ dropped-in = []
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-store-memory = { path = "../store-memory" }
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The conformance suites (IF §14) and the R131 scan: the only busbar dev-dependency (rule 1b).
-busbar-plugin-test = { workspace = true, features = ["test-seal"] }
+# The wire golden recorder (tests/golden) drives the linked image through its real entries over the host side.
+busbar-store-memory = { path = "../store-memory", features = ["golden"] }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

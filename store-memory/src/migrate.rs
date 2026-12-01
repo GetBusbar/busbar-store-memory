@@ -9,8 +9,8 @@
 //! dropped too, with its line, so an upgraded config always opens (u1). A bag that already is canonical answers nothing
 //! (`Settled::canonical` is `None`), so a second `open` of the returned CONFIG is a fixed point.
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use serde_json::{Map, Value};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::json::{self, JsonContainerTrait, JsonValueMutTrait, JsonValueTrait, Value};
 
 /// The only setting this store reads.
 const BUDGET_KEY: &str = "input_budget_bytes";
@@ -31,13 +31,18 @@ fn config(text: String) -> Fail {
 }
 
 fn kind_of(value: &Value) -> &'static str {
-    match value {
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
-        Value::Null => "null",
+    if value.is_boolean() {
+        "a boolean"
+    } else if value.is_number() {
+        "a number"
+    } else if value.is_str() {
+        "a string"
+    } else if value.is_array() {
+        "an array"
+    } else if value.is_object() {
+        "an object"
+    } else {
+        "null"
     }
 }
 
@@ -58,22 +63,21 @@ fn whole(value: &Value) -> Option<usize> {
 /// # Errors
 /// REFUSED R_CONFIG: malformed JSON, a value that is not an object, or an `input_budget_bytes` that is not a
 /// positive integer.
-pub(crate) fn parse(bytes: &[u8]) -> Result<(usize, Map<String, Value>), Fail> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<(usize, Value), Fail> {
     if bytes.trim_ascii().is_empty() {
-        return Ok((usize::MAX, Map::new()));
+        return Ok((usize::MAX, json::json!({})));
     }
-    let value: Value = serde_json::from_slice(bytes)
+    let object = json::parse_value(bytes)
         .map_err(|e| config(format!("invalid memory plugin config: {e}")))?;
-    let object = match value {
-        Value::Null => return Ok((usize::MAX, Map::new())),
-        Value::Object(object) => object,
-        other => {
-            return Err(config(format!(
-                "invalid memory plugin config: expected a JSON object, got {}",
-                kind_of(&other)
-            )));
-        }
-    };
+    if object.is_null() {
+        return Ok((usize::MAX, json::json!({})));
+    }
+    if !object.is_object() {
+        return Err(config(format!(
+            "invalid memory plugin config: expected a JSON object, got {}",
+            kind_of(&object)
+        )));
+    }
     let budget = match object.get(BUDGET_KEY) {
         Some(value) => whole(value)
             .filter(|n| *n > 0)
@@ -104,22 +108,31 @@ pub(crate) fn budget_floor(budget: usize) -> Result<(), Fail> {
 pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
     let (mut budget, mut object) = parse(bytes)?;
     let mut removed = Vec::new();
-    object.retain(|key, _| {
+    let mut keys: Vec<String> = object
+        .as_object()
+        .map(|members| members.iter().map(|(key, _)| key.to_string()).collect())
+        .unwrap_or_default();
+    keys.sort();
+    for key in keys {
         if key == BUDGET_KEY {
-            return true;
+            continue;
         }
         removed.push(format!(
             "removed settings.{}: the memory store never used this setting",
             key.escape_debug()
         ));
-        false
-    });
+        if let Some(members) = object.as_object_mut() {
+            members.remove(&key);
+        }
+    }
     // u1 (designer 1, STORE-ATOMIC-POINTS): a bag carrying a key 1.6 drops is a 1.5.x bag. Its budget under
     // `max_out` is dropped with its line, so an upgraded config always opens; a current bag keeps what it says and
     // `budget_floor` refuses it.
     let max_out = crate::engine::OUT_MAX;
     if !removed.is_empty() && budget < max_out {
-        object.remove(BUDGET_KEY);
+        if let Some(members) = object.as_object_mut() {
+            members.remove(&BUDGET_KEY);
+        }
         removed.push(format!(
             "removed settings.{BUDGET_KEY}: {budget} is below this store's max_out {max_out}, so the upgraded bag \
              keeps no input budget"
@@ -130,7 +143,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
         None
     } else {
         Some(
-            serde_json::to_vec(&object)
+            json::to_vec(&object)
                 .map_err(|e| config(format!("invalid memory plugin config: {e}")))?,
         )
     };
