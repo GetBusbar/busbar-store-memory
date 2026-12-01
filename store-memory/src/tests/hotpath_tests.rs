@@ -171,7 +171,8 @@ fn reused_staging_answers_and_holds_what_fresh_staging_does() {
     let fresh = Engine::new(DATASET, [8; 16], [9; 16], usize::MAX);
     let keys: Vec<[u8; 2]> = (0..70u8).map(|i| [b'w', i]).collect();
     let wide: Vec<M<'_>> = keys.iter().map(|k| put(NS_D, k, b"wide")).collect();
-    let script: Vec<(u32, (u32, u64, u64), Vec<M<'_>>)> = vec![
+    type CommitStep<'a> = (u32, (u32, u64, u64), Vec<M<'a>>);
+    let script: Vec<CommitStep<'_>> = vec![
         (
             0,
             (0, 0, 0),
