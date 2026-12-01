@@ -246,7 +246,7 @@ fn retention_boundary_uses_actual_container_capacity() {
     for below in [false, true] {
         let mut counts: HashMap<[u8; 16], usize> = HashMap::default();
         counts.try_reserve(128).unwrap();
-        let mut puts: Vec<(Vec<u8>, Value)> = Vec::new();
+        let mut puts: Vec<Staged> = Vec::new();
         puts.try_reserve(128).unwrap();
         let mut first: Vec<(Vec<u8>, Value)> = Vec::new();
         first.try_reserve(128).unwrap();
@@ -268,7 +268,7 @@ fn retention_boundary_uses_actual_container_capacity() {
     let mut scratch: Scratch = Scratch::default();
     scratch.keep(
         HashMap::<[u8; 16], usize>::default(),
-        Vec::<(Vec<u8>, Value)>::new(),
+        Vec::<Staged>::new(),
         Vec::<(Vec<u8>, Value)>::new(),
         (0, 0, 0),
     );
