@@ -18,11 +18,11 @@ const NS_D: [u8; 16] = [6; 16];
 /// One mutation: namespace, tag, key, value (a PUT's), exact length (a range delete's).
 type M<'a> = ([u8; 16], u32, &'a [u8], &'a [u8], u64);
 
-fn put<'a>(ns: [u8; 16], key: &'a [u8], value: &'a [u8]) -> M<'a> {
+pub(crate) fn put<'a>(ns: [u8; 16], key: &'a [u8], value: &'a [u8]) -> M<'a> {
     (ns, wire::MUTATION_PUT, key, value, 0)
 }
 
-fn delete(ns: [u8; 16], key: &[u8]) -> M<'_> {
+pub(crate) fn delete(ns: [u8; 16], key: &[u8]) -> M<'_> {
     (ns, wire::MUTATION_DELETE, key, b"", 0)
 }
 
@@ -72,7 +72,7 @@ fn request(slot: u32, guard: (u32, u64, u64), mutations: &[M<'_>]) -> Reply {
     request
 }
 
-fn commit(engine: &Engine, slot: u32, mutations: &[M<'_>]) -> u32 {
+pub(crate) fn commit(engine: &Engine, slot: u32, mutations: &[M<'_>]) -> u32 {
     let request = request(slot, (0, 0, 0), mutations);
     engine
         .commit_req(request.as_bytes(), [slot as u8; 32], || {

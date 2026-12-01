@@ -13,7 +13,8 @@
 //!
 //! WHAT EACH ENTRY COSTS. Nothing is kept per commit: a slot row is overwritten in place, a generation record is
 //! advanced in place, and the records are what core put and has not deleted. `read` is one lookup per address
-//! and `commit` one per condition and mutation, whatever the store holds or has ever held. `scan` and a range
+//! (two for a read of more than `INLINE_READ_ADDRESSES`, which keeps nothing per address) and `commit` one per
+//! condition and mutation, whatever the store holds or has ever held. `scan` and a range
 //! delete walk their namespace's whole table (a hash table has no order), which keeps the capacity of its
 //! largest size until its deletes empty it; nothing else depends on size.
 
@@ -40,8 +41,9 @@ const INLINE_READ_ADDRESSES: usize = 4;
 
 type Value = SecureVec;
 type Table = HashMap<Vec<u8>, Value>;
-/// One address of a `read`: its namespace and its key, then (once looked up) the value found there.
-type Place<'a> = ([u8; 16], Option<&'a [u8]>);
+/// One staged PUT: the store's own copy of its key (`None` when its table already owns that key, see
+/// [`owned_key`]) and of its value.
+type Staged = (Option<Vec<u8>>, Value);
 
 #[derive(Default)]
 struct State {
@@ -57,7 +59,7 @@ struct State {
 #[derive(Default)]
 struct Scratch {
     put_counts: HashMap<[u8; 16], usize>,
-    puts: Vec<(Vec<u8>, Value)>,
+    puts: Vec<Staged>,
     first: Vec<(Vec<u8>, Value)>,
 }
 
@@ -68,7 +70,7 @@ impl Scratch {
     fn keep(
         &mut self,
         mut put_counts: HashMap<[u8; 16], usize>,
-        mut puts: Vec<(Vec<u8>, Value)>,
+        mut puts: Vec<Staged>,
         mut first: Vec<(Vec<u8>, Value)>,
         demand: (usize, usize, usize),
     ) {
@@ -145,6 +147,38 @@ fn held(source: &[u8]) -> Result<Value, Fail> {
     let mut value = SecureVec::with_capacity(source.len()).map_err(|_| limit())?;
     value.extend(source).map_err(|_| limit())?;
     Ok(value)
+}
+
+/// The key a PUT stages. `None` when its namespace's table already owns that key and no delete before the PUT
+/// in its commit can take it away: the PUT then replaces the value in place and the table keeps the key it has,
+/// so an overwrite copies no key. Otherwise the store's own copy, which the table will keep.
+fn owned_key(
+    state: &State,
+    namespace: [u8; 16],
+    key: &[u8],
+    deleted_before: bool,
+) -> Result<Option<Vec<u8>>, Fail> {
+    let owned = !deleted_before
+        && state
+            .records
+            .get(&namespace)
+            .is_some_and(|table| table.contains_key(key));
+    if owned {
+        Ok(None)
+    } else {
+        copy(key).map(Some)
+    }
+}
+
+/// The bytes of a READ_VALUES answer: its READ_DONE, then one VALUE record per value looked up (`None` when
+/// nothing lives at that address). With no values it is the size of a bare READ_DONE.
+pub(crate) fn read_room<'v>(values: impl Iterator<Item = Option<&'v [u8]>>) -> usize {
+    let mut room = sized(size_of::<wire::ReadDone>());
+    for value in values {
+        let body = size_of::<wire::ValueRec>() + value.map_or(0, <[u8]>::len);
+        room = room.saturating_add(sized(body));
+    }
+    room
 }
 
 fn stage<T>(into: &mut Vec<T>, item: T) -> Result<(), Fail> {
@@ -263,25 +297,16 @@ impl Engine {
     }
 
     /// `read`: READ_DONE, then one VALUE per ADDRESS in order (none when the time guard fails), written to the
-    /// answer, reserved at its exact size. `now` is read once the lock is held.
+    /// answer, reserved at its exact size. `now` is read once the lock is held. A read allocates nothing but its
+    /// answer: up to [`INLINE_READ_ADDRESSES`] values are looked up once and held on the stack; a longer read is
+    /// looked up twice under the same lock (once to size the answer, once to write it), so it holds nothing per
+    /// address and both passes find the same values.
     pub(crate) fn read(
         &self,
         head: &Read<'_>,
         now: impl FnOnce() -> u64,
         out: &mut Values,
     ) -> Result<(), Fail> {
-        // Each address, then in its place the value found: a few places on the stack for the usual read, a list
-        // for the rest of a longer one.
-        let mut few = [([0; 16], None); INLINE_READ_ADDRESSES];
-        let mut many: Vec<Place<'_>> = Vec::new();
-        let mut count = 0usize;
-        for (namespace, key) in head.addresses() {
-            match few.get_mut(count) {
-                Some(place) => *place = (namespace, Some(key)),
-                None => stage(&mut many, (namespace, Some(key)))?,
-            }
-            count += 1;
-        }
         self.bind(head.dataset)?;
         let state = self.guard()?;
         let now = now();
@@ -291,20 +316,32 @@ impl Engine {
             observed_at: now,
             authority: self.authority,
         };
-        let mut room = sized(size_of::<wire::ReadDone>());
         if !permits(&head.guard, now)? {
-            out.reserve(room);
+            out.reserve(read_room(std::iter::empty()));
             return out.done(&done(wire::READ_TIME_GUARD_FAILED));
         }
-        for (namespace, place) in few.iter_mut().take(count).chain(&mut many) {
-            *place = place.and_then(|key| state.get(*namespace, key));
-            let body = size_of::<wire::ValueRec>() + place.map_or(0, <[u8]>::len);
-            room = room.saturating_add(sized(body));
-        }
-        out.reserve(room);
-        out.done(&done(wire::READ_VALUES))?;
-        for (_, value) in few.iter().take(count).chain(&many) {
-            out.value(*value)?;
+        let records: &State = &state;
+        let count = head.count();
+        if count <= INLINE_READ_ADDRESSES {
+            let mut few = [None; INLINE_READ_ADDRESSES];
+            for (place, (namespace, key)) in few.iter_mut().zip(head.addresses()) {
+                *place = records.get(namespace, key);
+            }
+            out.reserve(read_room(few.iter().take(count).copied()));
+            out.done(&done(wire::READ_VALUES))?;
+            for value in few.iter().take(count) {
+                out.value(*value)?;
+            }
+        } else {
+            let values = move || {
+                head.addresses()
+                    .map(move |(namespace, key)| records.get(namespace, key))
+            };
+            out.reserve(read_room(values()));
+            out.done(&done(wire::READ_VALUES))?;
+            for value in values() {
+                out.value(value)?;
+            }
         }
         Ok(())
     }
@@ -518,6 +555,9 @@ impl Engine {
             mut puts,
             mut first,
         } = std::mem::take(&mut state.scratch);
+        // Whether a delete or range delete came earlier in this commit: after one, a PUT cannot count on its table
+        // still holding its key when it is applied, so it stages its own copy (`owned_key`).
+        let mut deleted_before = false;
         for m in mutations {
             let is_put = m.tag == wire::MUTATION_PUT;
             if let Some(count) = put_counts.get_mut(&m.namespace) {
@@ -527,7 +567,10 @@ impl Engine {
                 put_counts.insert(m.namespace, usize::from(is_put));
             }
             if is_put {
-                stage(&mut puts, (copy(m.key)?, held(m.value)?))?;
+                let key = owned_key(&state, m.namespace, m.key, deleted_before)?;
+                stage(&mut puts, (key, held(m.value)?))?;
+            } else {
+                deleted_before = true;
             }
         }
         // A namespace mutated for the first time gets its generation record; every later one advances in place.
@@ -579,12 +622,26 @@ impl Engine {
         for m in mutations {
             match m.tag {
                 wire::MUTATION_PUT => {
-                    if let Some((key, value)) = staged.next() {
-                        state
-                            .records
-                            .entry(m.namespace)
-                            .or_default()
-                            .insert(key, value);
+                    match staged.next() {
+                        Some((Some(key), value)) => {
+                            state
+                                .records
+                                .entry(m.namespace)
+                                .or_default()
+                                .insert(key, value);
+                        }
+                        // The table owned this key when it was staged and no delete has run since (`owned_key`),
+                        // so it still does: the value is replaced in place and the old one wiped as it drops.
+                        Some((None, value)) => {
+                            if let Some(slot) = state
+                                .records
+                                .get_mut(&m.namespace)
+                                .and_then(|table| table.get_mut(m.key))
+                            {
+                                *slot = value;
+                            }
+                        }
+                        None => {}
                     }
                 }
                 // G1: the store's per-writer delete of every slot record. The decode admits a `SLOT_NS`
