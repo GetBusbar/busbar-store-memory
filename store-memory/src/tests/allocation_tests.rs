@@ -104,6 +104,8 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
         let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
         let seed = request(0, false);
         engine.commit_req(seed.as_bytes(), [8; 32], || 100).unwrap();
+        let warmed = hotpath_tests::capacities(&engine);
+        assert!(warmed.0 > 0 && warmed.1 > 0 && warmed.2 > 0);
         let previous = *engine.guard().unwrap().slot_row(WRITER, 0).unwrap();
         let update = request(1, true);
         let failure = {
@@ -117,6 +119,9 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
         );
         {
             let state = engine.guard().unwrap();
+            assert_eq!(state.scratch.put_counts.capacity(), 0);
+            assert_eq!(state.scratch.puts.capacity(), 0);
+            assert_eq!(state.scratch.first.capacity(), 0);
             assert_eq!(state.get(FIRST, b"key"), Some(b"original".as_slice()));
             assert_eq!(state.get(SECOND, b"key"), None);
             assert_eq!(state.generation(FIRST).unwrap(), 1);
@@ -132,6 +137,9 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
             .commit_req(update.as_bytes(), [9; 32], || 102)
             .unwrap();
         let state = engine.guard().unwrap();
+        assert!(state.scratch.put_counts.capacity() > 0);
+        assert!(state.scratch.puts.capacity() > 0);
+        assert!(state.scratch.first.capacity() > 0);
         assert_eq!(state.get(FIRST, b"key"), Some(b"replacement".as_slice()));
         assert_eq!(state.get(SECOND, b"key"), Some(b"added".as_slice()));
         assert_eq!(state.generation(FIRST).unwrap(), 2);
@@ -148,4 +156,85 @@ fn copy_refusal_scope_restores_after_unwind() {
     });
     assert!(result.is_err());
     assert!(reserve_value().is_ok());
+}
+
+#[test]
+fn an_overwrite_stages_no_key_copy_and_a_put_after_a_delete_brings_its_own() {
+    use hotpath_tests::{commit, delete, put};
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    let applied = wire::COMMIT_APPLIED;
+    assert_eq!(
+        commit(
+            &engine,
+            0,
+            &[put(FIRST, b"k", b"one"), put(FIRST, b"j", b"jay")]
+        ),
+        applied
+    );
+    {
+        let state = engine.guard().unwrap();
+        // The table owns `k`: a PUT over it stages no key, unless a delete came before it in its commit.
+        assert_eq!(owned_key(&state, FIRST, b"k", false).unwrap(), None);
+        assert_eq!(
+            owned_key(&state, FIRST, b"k", true).unwrap().as_deref(),
+            Some(b"k".as_slice())
+        );
+        assert_eq!(
+            owned_key(&state, FIRST, b"new", false).unwrap().as_deref(),
+            Some(b"new".as_slice())
+        );
+        assert_eq!(
+            owned_key(&state, SECOND, b"k", false).unwrap().as_deref(),
+            Some(b"k".as_slice())
+        );
+    }
+    let get = |key: &[u8]| engine.guard().unwrap().get(FIRST, key).map(<[u8]>::to_vec);
+    // An overwrite replaces the value in place.
+    assert_eq!(commit(&engine, 1, &[put(FIRST, b"k", b"two")]), applied);
+    assert_eq!(get(b"k").as_deref(), Some(b"two".as_slice()));
+    // A delete, then a PUT of the same key, in one commit.
+    assert_eq!(
+        commit(
+            &engine,
+            2,
+            &[delete(FIRST, b"k"), put(FIRST, b"k", b"three")]
+        ),
+        applied
+    );
+    assert_eq!(get(b"k").as_deref(), Some(b"three".as_slice()));
+    // An overwrite, a delete and a PUT again of one key, in one commit.
+    assert_eq!(
+        commit(
+            &engine,
+            3,
+            &[
+                put(FIRST, b"j", b"x"),
+                delete(FIRST, b"j"),
+                put(FIRST, b"j", b"y")
+            ]
+        ),
+        applied
+    );
+    assert_eq!(get(b"j").as_deref(), Some(b"y".as_slice()));
+    // A range delete of every one-byte key, then a PUT of one of them.
+    assert_eq!(
+        commit(
+            &engine,
+            4,
+            &[
+                (
+                    FIRST,
+                    wire::MUTATION_DELETE_RANGE,
+                    b"".as_slice(),
+                    b"".as_slice(),
+                    1
+                ),
+                put(FIRST, b"j", b"z")
+            ]
+        ),
+        applied
+    );
+    assert_eq!(get(b"k"), None);
+    assert_eq!(get(b"j").as_deref(), Some(b"z".as_slice()));
+    assert_eq!(engine.guard().unwrap().generation(FIRST).unwrap(), 5);
 }

@@ -240,3 +240,39 @@ fn an_exhausted_generation_refuses_the_commit_and_changes_nothing() {
         "no verdict was recorded"
     );
 }
+
+#[test]
+fn retention_boundary_uses_actual_container_capacity() {
+    for below in [false, true] {
+        let mut counts: HashMap<[u8; 16], usize> = HashMap::default();
+        counts.try_reserve(128).unwrap();
+        let mut puts: Vec<Staged> = Vec::new();
+        puts.try_reserve(128).unwrap();
+        let mut first: Vec<(Vec<u8>, Value)> = Vec::new();
+        first.try_reserve(128).unwrap();
+        let original = (counts.capacity(), puts.capacity(), first.capacity());
+        let demand = (
+            original.0.div_ceil(4) - usize::from(below),
+            original.1.div_ceil(4) - usize::from(below),
+            original.2.div_ceil(4) - usize::from(below),
+        );
+        let mut scratch: Scratch = Scratch::default();
+        scratch.keep(counts, puts, first, demand);
+        let retained = (
+            scratch.put_counts.capacity(),
+            scratch.puts.capacity(),
+            scratch.first.capacity(),
+        );
+        assert_eq!(retained, if below { (0, 0, 0) } else { original });
+    }
+    let mut scratch: Scratch = Scratch::default();
+    scratch.keep(
+        HashMap::<[u8; 16], usize>::default(),
+        Vec::<Staged>::new(),
+        Vec::<(Vec<u8>, Value)>::new(),
+        (0, 0, 0),
+    );
+    assert_eq!(scratch.put_counts.capacity(), 0);
+    assert_eq!(scratch.puts.capacity(), 0);
+    assert_eq!(scratch.first.capacity(), 0);
+}

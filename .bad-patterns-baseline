@@ -1,0 +1,1 @@
+store-memory/src/engine.rs: BP03 fresh_buffer: `v` is a fresh per-call buffer that this fn grows (format!/collect by another spelling); write into the op's reused buffer (a field or a passed-in &mut, cleared per use)

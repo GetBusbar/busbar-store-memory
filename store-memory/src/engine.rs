@@ -13,7 +13,8 @@
 //!
 //! WHAT EACH ENTRY COSTS. Nothing is kept per commit: a slot row is overwritten in place, a generation record is
 //! advanced in place, and the records are what core put and has not deleted. `read` is one lookup per address
-//! and `commit` one per condition and mutation, whatever the store holds or has ever held. `scan` and a range
+//! (two for a read of more than `INLINE_READ_ADDRESSES`, which keeps nothing per address) and `commit` one per
+//! condition and mutation, whatever the store holds or has ever held. `scan` and a range
 //! delete walk their namespace's whole table (a hash table has no order), which keeps the capacity of its
 //! largest size until its deletes empty it; nothing else depends on size.
 
@@ -40,14 +41,58 @@ const INLINE_READ_ADDRESSES: usize = 4;
 
 type Value = SecureVec;
 type Table = HashMap<Vec<u8>, Value>;
-/// One address of a `read`: its namespace and its key, then (once looked up) the value found there.
-type Place<'a> = ([u8; 16], Option<&'a [u8]>);
+/// One staged PUT: the store's own copy of its key (`None` when its table already owns that key, see
+/// [`owned_key`]) and of its value.
+type Staged = (Option<Vec<u8>>, Value);
 
 #[derive(Default)]
 struct State {
     records: HashMap<[u8; 16], Table>,
     /// writer -> one optional row per slot, grown to the highest slot used (below `MAX_SLOTS`).
     slots: HashMap<[u8; 16], Vec<Option<SlotRow>>>,
+    /// The commit staging buffers, empty between commits and reused by the next one.
+    scratch: Scratch,
+}
+
+/// One commit's staging: each mutated namespace's PUT count, the copies of the records it will keep, and the
+/// generation records of the namespaces it mutates for the first time.
+#[derive(Default)]
+struct Scratch {
+    put_counts: HashMap<[u8; 16], usize>,
+    puts: Vec<Staged>,
+    first: Vec<(Vec<u8>, Value)>,
+}
+
+impl Scratch {
+    /// Retains empty staging while useful to the just-completed evaluation. The quarter-occupancy
+    /// trigger gives geometric slack, like `thin`, rather than imposing a fixed request-width cap.
+    /// A zero-demand or oversized buffer is dropped; keep itself never allocates or returns an error.
+    fn keep(
+        &mut self,
+        mut put_counts: HashMap<[u8; 16], usize>,
+        mut puts: Vec<Staged>,
+        mut first: Vec<(Vec<u8>, Value)>,
+        demand: (usize, usize, usize),
+    ) {
+        put_counts.clear();
+        puts.clear();
+        first.clear();
+        self.put_counts = if demand.0 > 0 && put_counts.capacity().div_ceil(4) <= demand.0 {
+            put_counts
+        } else {
+            HashMap::default()
+        };
+        self.puts = if demand.1 > 0 && puts.capacity().div_ceil(4) <= demand.1 {
+            puts
+        } else {
+            Vec::new()
+        };
+        self.first = if demand.2 > 0 && first.capacity().div_ceil(4) <= demand.2 {
+            first
+        } else {
+            Vec::new()
+        };
+    }
 }
 
 /// One opened dataset: its three facts and its records.
@@ -94,37 +139,46 @@ fn copy(source: &[u8]) -> Result<Vec<u8>, Fail> {
     Ok(v)
 }
 
-/// `len` zero bytes, all live, in wiping custody before any value byte is written into them: one exact
-/// allocation, adopted without a copy.
-fn custody(len: usize) -> Result<Value, Fail> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| limit())?;
-    v.resize(len, 0);
-    Ok(SecureVec::from(v))
-}
-
-/// Copies value bytes one at a time, never through `memcpy`. A libc `memcpy` stages the bytes it moves in
-/// caller-saved vector registers and leaves them there; the next code that saves those registers writes the
-/// value onto a stack nobody wipes. A host writer that panics does exactly that: the first unwind in a
-/// process makes libgcc_s resolve its lazily bound symbols, and the aarch64 glibc resolver
-/// (`_dl_runtime_resolve`) saves q0..q7 on the stack (shown on the CI runners: the old memcpy path leaks one
-/// copy cold, none with `LD_BIND_NOW` or after a warm-up panic). `black_box` keeps
-/// the compiler from turning this loop back into a `memcpy` or a vector loop, so at most one byte is ever in
-/// a register.
-fn fill(into: &mut [u8], from: &[u8]) {
-    for (to, byte) in into.iter_mut().zip(from) {
-        *to = std::hint::black_box(*byte);
-    }
-}
-
 /// The store's own copy of a value: one exact allocation, in custody before it is written, written once
-/// (see [`fill`]) and wiped when it is released.
+/// (`SecureVec::extend`, the SDK's byte-at-a-time custody copy) and wiped when it is released.
 fn held(source: &[u8]) -> Result<Value, Fail> {
     #[cfg(test)]
     allocation_tests::reserve_value()?;
-    let mut value = custody(source.len())?;
-    fill(&mut value, source);
+    let mut value = SecureVec::with_capacity(source.len()).map_err(|_| limit())?;
+    value.extend(source).map_err(|_| limit())?;
     Ok(value)
+}
+
+/// The key a PUT stages. `None` when its namespace's table already owns that key and no delete before the PUT
+/// in its commit can take it away: the PUT then replaces the value in place and the table keeps the key it has,
+/// so an overwrite copies no key. Otherwise the store's own copy, which the table will keep.
+fn owned_key(
+    state: &State,
+    namespace: [u8; 16],
+    key: &[u8],
+    deleted_before: bool,
+) -> Result<Option<Vec<u8>>, Fail> {
+    let owned = !deleted_before
+        && state
+            .records
+            .get(&namespace)
+            .is_some_and(|table| table.contains_key(key));
+    if owned {
+        Ok(None)
+    } else {
+        copy(key).map(Some)
+    }
+}
+
+/// The bytes of a READ_VALUES answer: its READ_DONE, then one VALUE record per value looked up (`None` when
+/// nothing lives at that address). With no values it is the size of a bare READ_DONE.
+pub(crate) fn read_room<'v>(values: impl Iterator<Item = Option<&'v [u8]>>) -> usize {
+    let mut room = sized(size_of::<wire::ReadDone>());
+    for value in values {
+        let body = size_of::<wire::ValueRec>() + value.map_or(0, <[u8]>::len);
+        room = room.saturating_add(sized(body));
+    }
+    room
 }
 
 fn stage<T>(into: &mut Vec<T>, item: T) -> Result<(), Fail> {
@@ -243,25 +297,16 @@ impl Engine {
     }
 
     /// `read`: READ_DONE, then one VALUE per ADDRESS in order (none when the time guard fails), written to the
-    /// answer, reserved at its exact size. `now` is read once the lock is held.
+    /// answer, reserved at its exact size. `now` is read once the lock is held. A read allocates nothing but its
+    /// answer: up to [`INLINE_READ_ADDRESSES`] values are looked up once and held on the stack; a longer read is
+    /// looked up twice under the same lock (once to size the answer, once to write it), so it holds nothing per
+    /// address and both passes find the same values.
     pub(crate) fn read(
         &self,
         head: &Read<'_>,
         now: impl FnOnce() -> u64,
         out: &mut Values,
     ) -> Result<(), Fail> {
-        // Each address, then in its place the value found: a few places on the stack for the usual read, a list
-        // for the rest of a longer one.
-        let mut few = [([0; 16], None); INLINE_READ_ADDRESSES];
-        let mut many: Vec<Place<'_>> = Vec::new();
-        let mut count = 0usize;
-        for (namespace, key) in head.addresses() {
-            match few.get_mut(count) {
-                Some(place) => *place = (namespace, Some(key)),
-                None => stage(&mut many, (namespace, Some(key)))?,
-            }
-            count += 1;
-        }
         self.bind(head.dataset)?;
         let state = self.guard()?;
         let now = now();
@@ -271,20 +316,32 @@ impl Engine {
             observed_at: now,
             authority: self.authority,
         };
-        let mut room = sized(size_of::<wire::ReadDone>());
         if !permits(&head.guard, now)? {
-            out.reserve(room);
+            out.reserve(read_room(std::iter::empty()));
             return out.done(&done(wire::READ_TIME_GUARD_FAILED));
         }
-        for (namespace, place) in few.iter_mut().take(count).chain(&mut many) {
-            *place = place.and_then(|key| state.get(*namespace, key));
-            let body = size_of::<wire::ValueRec>() + place.map_or(0, <[u8]>::len);
-            room = room.saturating_add(sized(body));
-        }
-        out.reserve(room);
-        out.done(&done(wire::READ_VALUES))?;
-        for (_, value) in few.iter().take(count).chain(&many) {
-            out.value(*value)?;
+        let records: &State = &state;
+        let count = head.count();
+        if count <= INLINE_READ_ADDRESSES {
+            let mut few = [None; INLINE_READ_ADDRESSES];
+            for (place, (namespace, key)) in few.iter_mut().zip(head.addresses()) {
+                *place = records.get(namespace, key);
+            }
+            out.reserve(read_room(few.iter().take(count).copied()));
+            out.done(&done(wire::READ_VALUES))?;
+            for value in few.iter().take(count) {
+                out.value(*value)?;
+            }
+        } else {
+            let values = move || {
+                head.addresses()
+                    .map(move |(namespace, key)| records.get(namespace, key))
+            };
+            out.reserve(read_room(values()));
+            out.done(&done(wire::READ_VALUES))?;
+            for value in values() {
+                out.value(value)?;
+            }
         }
         Ok(())
     }
@@ -492,8 +549,15 @@ impl Engine {
         };
         // The single mutex covers every namespace, so we only need each namespace's PUT count
         // to reserve table capacity and advance its generation once.
-        let mut put_counts: HashMap<[u8; 16], usize> = HashMap::default();
-        let mut puts: Vec<(Vec<u8>, Value)> = Vec::new();
+        // The staging buffers the last commit left empty; a failure below releases them with what they staged.
+        let Scratch {
+            mut put_counts,
+            mut puts,
+            mut first,
+        } = std::mem::take(&mut state.scratch);
+        // Whether a delete or range delete came earlier in this commit: after one, a PUT cannot count on its table
+        // still holding its key when it is applied, so it stages its own copy (`owned_key`).
+        let mut deleted_before = false;
         for m in mutations {
             let is_put = m.tag == wire::MUTATION_PUT;
             if let Some(count) = put_counts.get_mut(&m.namespace) {
@@ -503,11 +567,13 @@ impl Engine {
                 put_counts.insert(m.namespace, usize::from(is_put));
             }
             if is_put {
-                stage(&mut puts, (copy(m.key)?, held(m.value)?))?;
+                let key = owned_key(&state, m.namespace, m.key, deleted_before)?;
+                stage(&mut puts, (key, held(m.value)?))?;
+            } else {
+                deleted_before = true;
             }
         }
         // A namespace mutated for the first time gets its generation record; every later one advances in place.
-        let mut first: Vec<(Vec<u8>, Value)> = Vec::new();
         let mut new_tables = 0;
         for (ns, &count) in &put_counts {
             if count > 0 && !state.records.contains_key(ns) {
@@ -550,16 +616,32 @@ impl Engine {
             };
             state.record(writer, index, row)?;
         }
-        let mut puts = puts.into_iter();
+        // Measure occupied staging before draining it into the records.
+        let demand = (put_counts.len(), puts.len(), first.len());
+        let mut staged = puts.drain(..);
         for m in mutations {
             match m.tag {
                 wire::MUTATION_PUT => {
-                    if let Some((key, value)) = puts.next() {
-                        state
-                            .records
-                            .entry(m.namespace)
-                            .or_default()
-                            .insert(key, value);
+                    match staged.next() {
+                        Some((Some(key), value)) => {
+                            state
+                                .records
+                                .entry(m.namespace)
+                                .or_default()
+                                .insert(key, value);
+                        }
+                        // The table owned this key when it was staged and no delete has run since (`owned_key`),
+                        // so it still does: the value is replaced in place and the old one wiped as it drops.
+                        Some((None, value)) => {
+                            if let Some(slot) = state
+                                .records
+                                .get_mut(&m.namespace)
+                                .and_then(|table| table.get_mut(m.key))
+                            {
+                                *slot = value;
+                            }
+                        }
+                        None => {}
                     }
                 }
                 // G1: the store's per-writer delete of every slot record. The decode admits a `SLOT_NS`
@@ -575,14 +657,17 @@ impl Engine {
                         if other == wire::MUTATION_DELETE {
                             table.remove(m.key);
                         } else {
-                            table.retain(|key, _| {
-                                !(key.len() as u64 == m.exact_length && key.starts_with(m.key))
-                            });
+                            table
+                                .extract_if(|key, _| {
+                                    key.len() as u64 == m.exact_length && key.starts_with(m.key)
+                                })
+                                .for_each(drop);
                         }
                     }
                 }
             }
         }
+        drop(staged);
         if let Some(generations) = state.records.get_mut(&wire::GENERATION_NS) {
             for ns in put_counts.keys() {
                 if let Some(bytes) = generations
@@ -592,7 +677,7 @@ impl Engine {
                     *bytes = (u64::from_le_bytes(*bytes) + 1).to_le_bytes();
                 }
             }
-            for (key, value) in first {
+            for (key, value) in first.drain(..) {
                 generations.insert(key, value);
             }
         }
@@ -611,6 +696,7 @@ impl Engine {
                 state.records.remove(ns);
             }
         }
+        state.scratch.keep(put_counts, puts, first, demand);
         Ok(answer(verdict.code()))
     }
 }
@@ -707,6 +793,10 @@ mod allocation_tests;
 #[cfg(test)]
 #[path = "tests/growth_tests.rs"]
 mod growth_tests;
+
+#[cfg(test)]
+#[path = "tests/hotpath_tests.rs"]
+pub(crate) mod hotpath_tests;
 
 #[cfg(test)]
 #[path = "tests/compat_tests.rs"]

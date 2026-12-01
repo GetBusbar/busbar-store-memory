@@ -5,10 +5,11 @@
 //! cases), driven through the engine with no host: requests are encoded with the SDK's own records, answers
 //! decoded with them. `now` is the argument a test sets.
 
-use crate::engine::{Engine, PHYSICAL_VERSION};
+use crate::engine::{hotpath_tests, Engine, PHYSICAL_VERSION};
 use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
+use busbar_plugin_sdk::typed::store::{Read, Values};
 
 const DATASET: [u8; 16] = [7; 16];
 const ATOMIC: [u8; 16] = [6; 16];
@@ -500,12 +501,15 @@ fn a_fence_and_a_predicate_on_one_address_are_independent_sets() {
     c.predicates = vec![exact(b"root", b"r1")];
     c.slot = 1;
     assert_eq!(code(&e, &c, 101), wire::COMMIT_APPLIED);
+    let warmed = hotpath_tests::capacities(&e);
+    assert!(warmed.0 > 0 && warmed.1 > 0);
     // An empty or other value is FENCED, never an error (C3).
     for value in [&b""[..], b"other"] {
         let mut stale = candidate(3, 1, vec![put(b"k", b"w")]);
         stale.slot = 2;
         stale.fences = vec![exact(b"root", value)];
         assert_eq!(code(&e, &stale, 102), wire::COMMIT_FENCED);
+        assert_eq!(hotpath_tests::capacities(&e), warmed);
     }
 }
 
@@ -793,6 +797,37 @@ fn a_read_of_more_addresses_than_fit_on_the_stack_answers_each_in_order() {
             .map(|key| (*key != b"k1" && *key != b"k4").then(|| key.to_vec()))
             .collect();
         assert_eq!(got, want, "{count} addresses");
+    }
+}
+
+#[test]
+fn a_read_longer_than_its_stack_places_writes_exactly_the_answer_it_sized() {
+    let e = engine();
+    let seeded: [(&[u8], &[u8]); 3] = [(b"k0", b"zero"), (b"empty", b""), (b"k2", b"two-two")];
+    let puts = seeded.iter().map(|(k, v)| put(k, v)).collect();
+    assert_eq!(code(&e, &candidate(1, 1, puts), 100), wire::COMMIT_APPLIED);
+    let found = |key: &[u8]| {
+        seeded
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.to_vec())
+    };
+    // Found, missing, empty and repeated addresses, on both sides of the stack places.
+    let pool: [&[u8]; 4] = [b"k0", b"missing", b"empty", b"k2"];
+    for count in 0..=13 {
+        let keys: Vec<&[u8]> = (0..count).map(|i| pool[i % pool.len()]).collect();
+        let want: Vec<Option<Vec<u8>>> = keys.iter().map(|&key| found(key)).collect();
+        let got = read_at(&e, NS, &keys, unguarded(), 100).expect("unguarded");
+        assert_eq!(got, want, "{count} addresses");
+        let request = read_request(DATASET, &keys);
+        let mut out = Values::new();
+        e.read(&Read::parse(&request).unwrap(), || 100, &mut out)
+            .unwrap();
+        assert_eq!(
+            out.bytes().len(),
+            crate::engine::read_room(want.iter().map(Option::as_deref)),
+            "{count} addresses: the answer is the size it reserved"
+        );
     }
 }
 
