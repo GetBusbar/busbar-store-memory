@@ -104,6 +104,8 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
         let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
         let seed = request(0, false);
         engine.commit_req(seed.as_bytes(), [8; 32], || 100).unwrap();
+        let warmed = hotpath_tests::capacities(&engine);
+        assert!(warmed.0 > 0 && warmed.1 > 0 && warmed.2 > 0);
         let previous = *engine.guard().unwrap().slot_row(WRITER, 0).unwrap();
         let update = request(1, true);
         let failure = {
@@ -117,6 +119,9 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
         );
         {
             let state = engine.guard().unwrap();
+            assert_eq!(state.scratch.put_counts.capacity(), 0);
+            assert_eq!(state.scratch.puts.capacity(), 0);
+            assert_eq!(state.scratch.first.capacity(), 0);
             assert_eq!(state.get(FIRST, b"key"), Some(b"original".as_slice()));
             assert_eq!(state.get(SECOND, b"key"), None);
             assert_eq!(state.generation(FIRST).unwrap(), 1);
@@ -132,6 +137,9 @@ fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
             .commit_req(update.as_bytes(), [9; 32], || 102)
             .unwrap();
         let state = engine.guard().unwrap();
+        assert!(state.scratch.put_counts.capacity() > 0);
+        assert!(state.scratch.puts.capacity() > 0);
+        assert!(state.scratch.first.capacity() > 0);
         assert_eq!(state.get(FIRST, b"key"), Some(b"replacement".as_slice()));
         assert_eq!(state.get(SECOND, b"key"), Some(b"added".as_slice()));
         assert_eq!(state.generation(FIRST).unwrap(), 2);

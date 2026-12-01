@@ -5,7 +5,7 @@
 //! cases), driven through the engine with no host: requests are encoded with the SDK's own records, answers
 //! decoded with them. `now` is the argument a test sets.
 
-use crate::engine::{Engine, PHYSICAL_VERSION};
+use crate::engine::{hotpath_tests, Engine, PHYSICAL_VERSION};
 use busbar_plugin_sdk::fail::{refused, Fail};
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
@@ -501,12 +501,15 @@ fn a_fence_and_a_predicate_on_one_address_are_independent_sets() {
     c.predicates = vec![exact(b"root", b"r1")];
     c.slot = 1;
     assert_eq!(code(&e, &c, 101), wire::COMMIT_APPLIED);
+    let warmed = hotpath_tests::capacities(&e);
+    assert!(warmed.0 > 0 && warmed.1 > 0);
     // An empty or other value is FENCED, never an error (C3).
     for value in [&b""[..], b"other"] {
         let mut stale = candidate(3, 1, vec![put(b"k", b"w")]);
         stale.slot = 2;
         stale.fences = vec![exact(b"root", value)];
         assert_eq!(code(&e, &stale, 102), wire::COMMIT_FENCED);
+        assert_eq!(hotpath_tests::capacities(&e), warmed);
     }
 }
 

@@ -48,6 +48,49 @@ struct State {
     records: HashMap<[u8; 16], Table>,
     /// writer -> one optional row per slot, grown to the highest slot used (below `MAX_SLOTS`).
     slots: HashMap<[u8; 16], Vec<Option<SlotRow>>>,
+    /// The commit staging buffers, empty between commits and reused by the next one.
+    scratch: Scratch,
+}
+
+/// One commit's staging: each mutated namespace's PUT count, the copies of the records it will keep, and the
+/// generation records of the namespaces it mutates for the first time.
+#[derive(Default)]
+struct Scratch {
+    put_counts: HashMap<[u8; 16], usize>,
+    puts: Vec<(Vec<u8>, Value)>,
+    first: Vec<(Vec<u8>, Value)>,
+}
+
+impl Scratch {
+    /// Retains empty staging while useful to the just-completed evaluation. The quarter-occupancy
+    /// trigger gives geometric slack, like `thin`, rather than imposing a fixed request-width cap.
+    /// A zero-demand or oversized buffer is dropped; keep itself never allocates or returns an error.
+    fn keep(
+        &mut self,
+        mut put_counts: HashMap<[u8; 16], usize>,
+        mut puts: Vec<(Vec<u8>, Value)>,
+        mut first: Vec<(Vec<u8>, Value)>,
+        demand: (usize, usize, usize),
+    ) {
+        put_counts.clear();
+        puts.clear();
+        first.clear();
+        self.put_counts = if demand.0 > 0 && put_counts.capacity().div_ceil(4) <= demand.0 {
+            put_counts
+        } else {
+            HashMap::default()
+        };
+        self.puts = if demand.1 > 0 && puts.capacity().div_ceil(4) <= demand.1 {
+            puts
+        } else {
+            Vec::new()
+        };
+        self.first = if demand.2 > 0 && first.capacity().div_ceil(4) <= demand.2 {
+            first
+        } else {
+            Vec::new()
+        };
+    }
 }
 
 /// One opened dataset: its three facts and its records.
@@ -94,36 +137,13 @@ fn copy(source: &[u8]) -> Result<Vec<u8>, Fail> {
     Ok(v)
 }
 
-/// `len` zero bytes, all live, in wiping custody before any value byte is written into them: one exact
-/// allocation, adopted without a copy.
-fn custody(len: usize) -> Result<Value, Fail> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| limit())?;
-    v.resize(len, 0);
-    Ok(SecureVec::from(v))
-}
-
-/// Copies value bytes one at a time, never through `memcpy`. A libc `memcpy` stages the bytes it moves in
-/// caller-saved vector registers and leaves them there; the next code that saves those registers writes the
-/// value onto a stack nobody wipes. A host writer that panics does exactly that: the first unwind in a
-/// process makes libgcc_s resolve its lazily bound symbols, and the aarch64 glibc resolver
-/// (`_dl_runtime_resolve`) saves q0..q7 on the stack (shown on the CI runners: the old memcpy path leaks one
-/// copy cold, none with `LD_BIND_NOW` or after a warm-up panic). `black_box` keeps
-/// the compiler from turning this loop back into a `memcpy` or a vector loop, so at most one byte is ever in
-/// a register.
-fn fill(into: &mut [u8], from: &[u8]) {
-    for (to, byte) in into.iter_mut().zip(from) {
-        *to = std::hint::black_box(*byte);
-    }
-}
-
 /// The store's own copy of a value: one exact allocation, in custody before it is written, written once
-/// (see [`fill`]) and wiped when it is released.
+/// (`SecureVec::extend`, the SDK's byte-at-a-time custody copy) and wiped when it is released.
 fn held(source: &[u8]) -> Result<Value, Fail> {
     #[cfg(test)]
     allocation_tests::reserve_value()?;
-    let mut value = custody(source.len())?;
-    fill(&mut value, source);
+    let mut value = SecureVec::with_capacity(source.len()).map_err(|_| limit())?;
+    value.extend(source).map_err(|_| limit())?;
     Ok(value)
 }
 
@@ -492,8 +512,12 @@ impl Engine {
         };
         // The single mutex covers every namespace, so we only need each namespace's PUT count
         // to reserve table capacity and advance its generation once.
-        let mut put_counts: HashMap<[u8; 16], usize> = HashMap::default();
-        let mut puts: Vec<(Vec<u8>, Value)> = Vec::new();
+        // The staging buffers the last commit left empty; a failure below releases them with what they staged.
+        let Scratch {
+            mut put_counts,
+            mut puts,
+            mut first,
+        } = std::mem::take(&mut state.scratch);
         for m in mutations {
             let is_put = m.tag == wire::MUTATION_PUT;
             if let Some(count) = put_counts.get_mut(&m.namespace) {
@@ -507,7 +531,6 @@ impl Engine {
             }
         }
         // A namespace mutated for the first time gets its generation record; every later one advances in place.
-        let mut first: Vec<(Vec<u8>, Value)> = Vec::new();
         let mut new_tables = 0;
         for (ns, &count) in &put_counts {
             if count > 0 && !state.records.contains_key(ns) {
@@ -550,11 +573,13 @@ impl Engine {
             };
             state.record(writer, index, row)?;
         }
-        let mut puts = puts.into_iter();
+        // Measure occupied staging before draining it into the records.
+        let demand = (put_counts.len(), puts.len(), first.len());
+        let mut staged = puts.drain(..);
         for m in mutations {
             match m.tag {
                 wire::MUTATION_PUT => {
-                    if let Some((key, value)) = puts.next() {
+                    if let Some((key, value)) = staged.next() {
                         state
                             .records
                             .entry(m.namespace)
@@ -575,14 +600,17 @@ impl Engine {
                         if other == wire::MUTATION_DELETE {
                             table.remove(m.key);
                         } else {
-                            table.retain(|key, _| {
-                                !(key.len() as u64 == m.exact_length && key.starts_with(m.key))
-                            });
+                            table
+                                .extract_if(|key, _| {
+                                    key.len() as u64 == m.exact_length && key.starts_with(m.key)
+                                })
+                                .for_each(drop);
                         }
                     }
                 }
             }
         }
+        drop(staged);
         if let Some(generations) = state.records.get_mut(&wire::GENERATION_NS) {
             for ns in put_counts.keys() {
                 if let Some(bytes) = generations
@@ -592,7 +620,7 @@ impl Engine {
                     *bytes = (u64::from_le_bytes(*bytes) + 1).to_le_bytes();
                 }
             }
-            for (key, value) in first {
+            for (key, value) in first.drain(..) {
                 generations.insert(key, value);
             }
         }
@@ -611,6 +639,7 @@ impl Engine {
                 state.records.remove(ns);
             }
         }
+        state.scratch.keep(put_counts, puts, first, demand);
         Ok(answer(verdict.code()))
     }
 }
@@ -707,6 +736,10 @@ mod allocation_tests;
 #[cfg(test)]
 #[path = "tests/growth_tests.rs"]
 mod growth_tests;
+
+#[cfg(test)]
+#[path = "tests/hotpath_tests.rs"]
+pub(crate) mod hotpath_tests;
 
 #[cfg(test)]
 #[path = "tests/compat_tests.rs"]
