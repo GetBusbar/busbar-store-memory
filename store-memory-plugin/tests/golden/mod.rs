@@ -95,7 +95,7 @@ pub mod det {
     }
 
     /// Restart the random counter (each transcript starts at the same draw).
-    pub fn reset() {
+    pub(super) fn reset() {
         DRAWS.set(0);
     }
 
@@ -163,7 +163,7 @@ pub mod det {
     const BASE: Host = host::<Det>();
 
     /// The host table: `host::<Det>()` with the fixed clock.
-    pub static HOST: Host = Host::new(
+    pub(super) static HOST: Host = Host::new(
         0,
         HostFns {
             now: Some(now),
