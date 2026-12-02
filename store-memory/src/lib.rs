@@ -7,9 +7,11 @@
 //! `cdylib` is the sibling `busbar-store-memory-plugin` crate, which exports the same header as `busbar_plugin`
 //! (`export!`).
 
-#![forbid(unsafe_code)]
-
 // The request path: the kind impl (`read`, `scan`, `commit`, `clock`, `info`) and the engine it calls per request.
+
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
+
 #[cfg_attr(
     not(test),
     deny(
