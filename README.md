@@ -54,7 +54,7 @@ cdylib; a build that links the logic crate as a row carries no export symbol.
 ## Tests
 
 The workspace tests need no server and no environment variable, so nothing is skipped locally or in CI: a
-failing test fails the build in both. `testing/conformance/cases.toml` is the data the engine's `busbar-plugin-conformance`
+failing test fails the build in both. `testing/conformance/cases.toml` is the data busbar-release's `busbar-plugin-conformance`
 runner drives the built cdylib with (CI job `conformance-kind`).
 
 ## Differences from 1.5.5
