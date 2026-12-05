@@ -33,7 +33,7 @@ fn write_all_four(e: &Engine) {
 }
 
 #[test]
-fn promise_memory_holds_keys_budgets_rate_limits_and_usage_counters__all_four_kinds_are_held_and_read_back(
+fn promise_memory_holds_keys_budgets_rate_limits_and_usage_counters_all_four_kinds_are_held_and_read_back(
 ) {
     let e = engine();
     write_all_four(&e);
@@ -56,7 +56,7 @@ fn promise_memory_holds_keys_budgets_rate_limits_and_usage_counters__all_four_ki
 }
 
 #[test]
-fn promise_memory_holds_keys_budgets_rate_limits_and_usage_counters__a_counter_advances_in_place_and_the_other_kinds_stay(
+fn promise_memory_holds_keys_budgets_rate_limits_and_usage_counters_a_counter_advances_in_place_and_the_other_kinds_stay(
 ) {
     let e = engine();
     write_all_four(&e);
@@ -94,7 +94,7 @@ fn promise_memory_holds_keys_budgets_rate_limits_and_usage_counters__a_counter_a
 }
 
 #[test]
-fn promise_memory_holds_keys_budgets_rate_limits_and_usage_counters__in_ram_only_a_new_instance_holds_none_of_it(
+fn promise_memory_holds_keys_budgets_rate_limits_and_usage_counters_in_ram_only_a_new_instance_holds_none_of_it(
 ) {
     let first = engine();
     write_all_four(&first);
