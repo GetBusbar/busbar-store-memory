@@ -1447,3 +1447,6 @@ fn a_commit_cut_at_either_native_write_point_leaves_none_or_all_of_it() {
         );
     }
 }
+
+#[path = "rc1_promises.rs"]
+mod rc1_promises;
