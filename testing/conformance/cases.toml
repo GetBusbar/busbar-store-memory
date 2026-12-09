@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# The memory store's conformance data (busbar.conformance.cases/1), run by `busbar-plugin-conformance` against the
+# The memory store's conformance data (busbar.conformance.cases/1), run by busbar-release's `busbar-plugin-conformance` against the
 # built image in CI. Converted from store-memory-plugin/tests/conformance.rs (see the MR inventory).
 format = "busbar.conformance.cases/1"
 kind = "store"
