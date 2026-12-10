@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The in-memory store as a droppable `kind: store` plugin: the logic crate re-exported whole, and its header
+//! The in-memory store as a droppable `kind: store` plugin: the logic crate's `MemoryStore` re-exported, and its header
 //! (`busbar_store_memory::PLUGIN`) exported as this image's ONE symbol, `busbar_plugin` (`export!`). The logic
 //! crate forbids `unsafe` and exports nothing, so a build that links it carries no symbol.
 //!

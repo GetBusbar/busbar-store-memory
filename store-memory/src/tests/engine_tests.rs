@@ -1448,5 +1448,125 @@ fn a_commit_cut_at_either_native_write_point_leaves_none_or_all_of_it() {
     }
 }
 
+/// codeaudit round 1: a range delete matches on the prefix as well as the exact length, so a same-length key with another prefix survives.
+#[test]
+fn a_range_delete_spares_a_key_of_the_exact_length_with_another_prefix() {
+    let e = engine();
+    let seed = candidate(1, 1, vec![put(b"pre1", b"1"), put(b"xyz9", b"2")]);
+    assert_eq!(code(&e, &seed, 100), wire::COMMIT_APPLIED);
+    let mut cut = candidate(2, 1, vec![Mutation::Range(NS, b"pre".to_vec(), 4)]);
+    cut.slot = 1;
+    assert_eq!(code(&e, &cut, 101), wire::COMMIT_APPLIED);
+    assert_eq!(get(&e, b"pre1"), None, "the matching key is deleted");
+    assert_eq!(
+        get(&e, b"xyz9"),
+        Some(b"2".to_vec()),
+        "the same-length key with another prefix stays"
+    );
+}
+
+/// codeaudit round 1: a commit needs every predicate to hold, so one failing predicate among passing ones conflicts and applies nothing.
+#[test]
+fn one_failing_predicate_among_passing_ones_conflicts_and_applies_nothing() {
+    let e = engine();
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"root", b"r1")]), 100),
+        wire::COMMIT_APPLIED
+    );
+    for (slot, predicates) in [
+        (1, vec![exact(b"root", b"r1"), exact(b"nope", b"x")]),
+        (2, vec![exact(b"nope", b"x"), exact(b"root", b"r1")]),
+    ] {
+        let mut c = candidate(2, 1, vec![put(b"k", b"v")]);
+        c.slot = slot;
+        c.predicates = predicates;
+        assert_eq!(code(&e, &c, 101), wire::COMMIT_CONDITION_CONFLICT);
+        assert_eq!(get(&e, b"k"), None, "nothing applied");
+    }
+}
+
+/// codeaudit round 1: a commit needs every fence to hold, so one failing fence among passing ones answers FENCED and applies nothing.
+#[test]
+fn one_failing_fence_among_passing_ones_answers_fenced_and_applies_nothing() {
+    let e = engine();
+    assert_eq!(
+        code(&e, &candidate(1, 1, vec![put(b"root", b"r1")]), 100),
+        wire::COMMIT_APPLIED
+    );
+    for (slot, fences) in [
+        (1, vec![exact(b"root", b"r1"), exact(b"nope", b"x")]),
+        (2, vec![exact(b"nope", b"x"), exact(b"root", b"r1")]),
+    ] {
+        let mut c = candidate(2, 1, vec![put(b"k", b"v")]);
+        c.slot = slot;
+        c.fences = fences;
+        assert_eq!(code(&e, &c, 101), wire::COMMIT_FENCED);
+        assert_eq!(get(&e, b"k"), None, "nothing applied");
+    }
+}
+
+/// codeaudit round 1: an OPID_CONFLICT or STALE answer leaves the slot row alone, so the original candidate still replays APPLIED.
+#[test]
+fn a_conflict_or_stale_answer_leaves_the_slot_row_untouched() {
+    let e = engine();
+    let original = candidate(1, 5, vec![put(b"k", b"1")]);
+    assert_eq!(code(&e, &original, 100), wire::COMMIT_APPLIED);
+    assert_eq!(
+        code(&e, &candidate(2, 5, vec![put(b"k", b"2")]), 101),
+        wire::COMMIT_OPID_CONFLICT
+    );
+    assert_eq!(
+        code(&e, &candidate(3, 4, vec![put(b"k", b"3")]), 102),
+        wire::COMMIT_STALE
+    );
+    let replay = commit(&e, &original, 103);
+    assert_eq!(
+        (replay.code, replay.observed_at),
+        (wire::COMMIT_APPLIED, 100),
+        "the original still replays its recorded verdict"
+    );
+    assert_eq!(get(&e, b"k"), Some(b"1".to_vec()));
+}
+
+/// codeaudit round 1: the give-back repeats while the new last row's cursor still would not fit, so a page can give back two rows.
+#[test]
+fn a_page_gives_back_two_rows_when_the_next_last_cursor_would_not_fit_either() {
+    use busbar_plugin_sdk::records::record_size;
+    let row =
+        |key: usize, value: usize| record_size(size_of::<wire::RowRec>() + key + value).unwrap();
+    let done = record_size(size_of::<wire::ScanDone>()).unwrap();
+    let long_key = vec![b'b'; 64];
+    let second = 8 << 20;
+    // Rows a, b (64-byte key), c fill the answer to its last byte, and d after them does not fit. Giving back c
+    // frees too little for b's 64-byte cursor, so b goes back too, and a's short cursor fits.
+    let first = (1..)
+        .find(|v| done + row(1, *v) + row(64, second) + row(1, 1) == crate::engine::OUT_MAX)
+        .expect("an exact fill exists");
+    assert!(row(1, 1) < record_size(64).unwrap());
+    let e = engine();
+    for (seq, (key, len)) in [
+        (b"a".to_vec(), first),
+        (long_key, second),
+        (b"c".to_vec(), 1),
+        (b"d".to_vec(), 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let c = candidate(seq as u8, seq as u64 + 1, vec![put(&key, &vec![0x5A; len])]);
+        assert_eq!(code(&e, &c, 100), wire::COMMIT_APPLIED);
+    }
+    let page = try_scan(&e, NS, b"", None, None, 10, u64::MAX).expect("a page, not a failure");
+    assert_eq!(
+        page.rows.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        vec![b"a".to_vec()],
+        "b and c both went back"
+    );
+    assert_eq!(
+        (page.continuation, page.next.as_deref()),
+        (wire::SCAN_CONTINUE, Some(&b"a"[..]))
+    );
+}
+
 #[path = "rc1_promises.rs"]
 mod rc1_promises;

@@ -2,8 +2,8 @@
 
 The 1.5.x tests drove this plugin through the old loader dispatcher (`Frame`, `Plugin::call`, `load_dropped`,
 the typed `Backend`), the Statement rendering and the contract's door macros. MIN-3 removes all of that surface;
-a test now reaches the plugin only through `busbar-plugin-test` (rule 1b, no `unsafe`, R131 in
-`tests/abi_scan.rs`), or, for the store's own logic, through the engine with no host at all.
+a test now reaches the plugin only through `busbar-plugin-test` (rule 1b, no `unsafe`, R131 is the `[source]` scan in
+`testing/conformance/cases.toml`), or, for the store's own logic, through the engine with no host at all.
 
 | Old test or file | Disposition |
 |---|---|
@@ -13,9 +13,9 @@ a test now reaches the plugin only through `busbar-plugin-test` (rule 1b, no `un
 | `v4_tests.rs`: `scan_page_holds_entries_bounded_by_the_page_*` (the `SCAN_HELD` capacity probe) | dropped with reason: it measured a private heap capacity; the behaviour it protected is `bounded_page_selection_matches_a_full_sort_on_every_page` |
 | `src/tests/migration_tests.rs`, `migrate_tests.rs` (`Migrate::migrate(settings, from)`) | `src/tests/migrate_tests.rs` over `settle`: the bag rule (every 1.5.5 key dropped, one line each, no value disclosed), canonical = fixed point, bad bags refused R_CONFIG. There is no `from` version any more (round 31): the store keys on the bag's own shape |
 | `src/tests/settings_schema_tests.rs`, `tests/settings_schema.rs` (Statement carries the schema) | `src/tests/settings_schema_tests.rs`: the schema and `open` give one verdict, and the schema accepts every older bag `open` accepts (round 31). The Statement carrier test is dropped: there is no Statement, D_SCHEMA is one describe item the suites read |
-| `tests/plugin/conformance.rs` (linked and dropped-in transcripts equal) | `store-memory-plugin/tests/conformance.rs`: `suites::store` runs the linked static and, with `BUSBAR_PLUGIN_CDYLIB`, the release cdylib through admit |
-| `tests/plugin/migrate.rs`, `both_config_names_register_*` | `conformance.rs`: `suites::migrate` cases; the two config names are C-ALIAS (`former_names: "memory"`) |
-| `tests/plugin/loader_metadata.rs` | `suites::store` C-STORE-INFO: `info` answers DUR_EPHEMERAL exactly when `FB_EPHEMERAL` is declared, and READ_DONE/COMMITTED/CLOCK authority equals the `info` authority |
+| `tests/plugin/conformance.rs` (linked and dropped-in transcripts equal) | `testing/conformance/cases.toml`: the `store` cases, run by busbar-release's `busbar-plugin-conformance` against the built image in CI job `conformance-kind`; `store-memory-plugin/tests/wire_golden.rs` pins the wire bytes |
+| `tests/plugin/migrate.rs`, `both_config_names_register_*` | `testing/conformance/cases.toml`: the migrate cases; the two config names are C-ALIAS (`former_names: "memory"`) |
+| `tests/plugin/loader_metadata.rs` | `testing/conformance/cases.toml` C-STORE-INFO: `info` answers DUR_EPHEMERAL exactly when `FB_EPHEMERAL` is declared, and READ_DONE/COMMITTED/CLOCK authority equals the `info` authority |
 | `tests/plugin/refusals.rs`, `loader_refusals.rs`, `support/host_connections.rs` | dropped with reason: they restated a `Mutant` door's ABI, layout, Statement and need metadata and probed host connections from inside a crossing. The kind, ABI and layout refusals are the loader's `admit` suite (W1-L1) over any plugin, the store never NEEDs (so there is no connection to probe), and the one-close-after-failed-ready case is the SDK's C-CLOSE-PARKED |
 | `tests/plugin/conformance_preopen.rs`, `loader_store_acceptance.rs` | dropped with reason: the pre-open inspection and `DoorPersistenceAxis` seams are deleted with the door |
 | `tests/plugin/kernel_startup_kit.rs` | dropped here, owed at W2-SW-STORE: the kernel's `store_kit` needs epoch rows (STORE-TRANSACTIONS §10 step 2), so it gates at that re-pin, not in this port |
