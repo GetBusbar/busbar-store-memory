@@ -54,7 +54,7 @@ struct State {
     scratch: Scratch,
 }
 
-/// One commit's staging: each mutated namespace's PUT count, the copies of the records it will keep, and the
+/// One commit's staging: each mutated namespace's count of PUTs that can insert, the copies of the records it will keep, and the
 /// generation records of the namespaces it mutates for the first time.
 #[derive(Default)]
 struct Scratch {
@@ -547,8 +547,8 @@ impl Engine {
         } else {
             &[]
         };
-        // The single mutex covers every namespace, so we only need each namespace's PUT count
-        // to reserve table capacity and advance its generation once.
+        // The single mutex covers every namespace, so we only need each namespace's count of PUTs that can
+        // insert (an overwrite in place adds no entry) to reserve table capacity, and to advance its generation once.
         // The staging buffers the last commit left empty; a failure below releases them with what they staged.
         let Scratch {
             mut put_counts,
@@ -560,14 +560,20 @@ impl Engine {
         let mut deleted_before = false;
         for m in mutations {
             let is_put = m.tag == wire::MUTATION_PUT;
+            let key = if is_put {
+                owned_key(&state, m.namespace, m.key, deleted_before)?
+            } else {
+                None
+            };
+            // Only a PUT that stages its own key can add an entry; one replaced in place needs no table room.
+            let inserts = usize::from(key.is_some());
             if let Some(count) = put_counts.get_mut(&m.namespace) {
-                *count += usize::from(is_put);
+                *count += inserts;
             } else {
                 put_counts.try_reserve(1).map_err(|_| limit())?;
-                put_counts.insert(m.namespace, usize::from(is_put));
+                put_counts.insert(m.namespace, inserts);
             }
             if is_put {
-                let key = owned_key(&state, m.namespace, m.key, deleted_before)?;
                 stage(&mut puts, (key, held(m.value)?))?;
             } else {
                 deleted_before = true;
