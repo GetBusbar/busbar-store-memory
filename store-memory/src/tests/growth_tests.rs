@@ -173,6 +173,46 @@ fn a_namespace_its_deletes_empty_is_dropped_with_its_table() {
     );
 }
 
+/// RED (codeaudit round 1, store-memory LOW): a PUT that replaces a key its table already holds adds no entry,
+/// so it reserves no room: overwriting a record of a full table neither grows nor rehashes it.
+#[test]
+fn an_overwrite_of_a_full_table_keeps_its_capacity() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    let commit = |i: u64, put: u64| {
+        let done = engine
+            .commit_req(
+                mutations(i, Some(put), None).as_bytes(),
+                [i as u8; 32],
+                || i,
+            )
+            .unwrap();
+        assert_eq!(done.code, wire::COMMIT_APPLIED);
+    };
+    let mut i = 0;
+    let full = loop {
+        i += 1;
+        assert!(i < 100_000, "a table fills to its capacity");
+        commit(i, i);
+        let state = engine.guard().unwrap();
+        let table = &state.records[&NS];
+        if table.len() == table.capacity() {
+            break table.capacity();
+        }
+    };
+    commit(i + 1, 1);
+    let state = engine.guard().unwrap();
+    assert_eq!(
+        state.records[&NS].len(),
+        full,
+        "an overwrite adds no record"
+    );
+    assert_eq!(
+        state.records[&NS].capacity(),
+        full,
+        "an overwrite of a full table reserves no room"
+    );
+}
+
 /// W-RETAINED (engine PT2 cause F): a table its deletes thin gives its capacity back, not only one they empty.
 /// A backlog of `PEAK` records drains to `KEPT`. The namespace never empties, so it keeps its table. Its
 /// capacity follows what it holds (at most 8x `KEPT`). It does not stay at the peak's for the life of the
