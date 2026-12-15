@@ -48,14 +48,109 @@ fn kind_of(value: &Value) -> &'static str {
 
 /// The budget a JSON number names, when it is a whole number: the schema's `integer`, which also admits a
 /// whole number written with a fraction or an exponent (`4096.0`, `1e3`). A budget past the address space
-/// saturates: it bounds nothing a request can reach. Negative numbers and fractions answer `None` or 0.
+/// saturates: it bounds nothing a request can reach. Negative numbers and fractions answer `None`, zero 0.
+/// The tree keeps each number's lexeme, and the lexeme is read exactly, never through binary64: a fraction
+/// near a whole number (`9007199254740992.5`) is a fraction, and a whole number past `f64` (`1e400`) saturates.
 fn whole(value: &Value) -> Option<usize> {
-    let n = match value.as_u64() {
-        Some(n) => n,
-        // `as` saturates: a negative whole number becomes 0 (refused), one past u64 becomes u64::MAX.
-        None => value.as_f64().filter(|f| f.fract() == 0.0)? as u64,
+    match value.as_raw_number() {
+        Some(raw) => whole_lexeme(raw.as_str().as_bytes()),
+        // A number built in memory, not parsed, has no lexeme: only an exact unsigned integer is whole.
+        None => value
+            .as_u64()
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+    }
+}
+
+/// Splits `text` after its leading ASCII digits.
+fn split_digits(text: &[u8]) -> (&[u8], &[u8]) {
+    let end = text
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
+/// The whole number an RFC 8259 number lexeme names, exactly: `None` for a malformed lexeme, a negative
+/// number or a fraction; 0 for any spelling of zero; `usize::MAX` for a whole number past it.
+fn whole_lexeme(text: &[u8]) -> Option<usize> {
+    let (negative, rest) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, text),
     };
-    Some(usize::try_from(n).unwrap_or(usize::MAX))
+    let (int, rest) = split_digits(rest);
+    // `int = zero / ( digit1-9 *DIGIT )`: no leading zero.
+    if int.is_empty() || (int.len() > 1 && int.first() == Some(&b'0')) {
+        return None;
+    }
+    let (frac, rest) = match rest.split_first() {
+        Some((b'.', after)) => match split_digits(after) {
+            (frac, rest) if !frac.is_empty() => (frac, rest),
+            _ => return None,
+        },
+        _ => (&[][..], rest),
+    };
+    let (exponent, rest) = match rest.split_first() {
+        Some((b'e' | b'E', after)) => {
+            let (minus, after) = match after.split_first() {
+                Some((b'-', after)) => (true, after),
+                Some((b'+', after)) => (false, after),
+                _ => (false, after),
+            };
+            let (digits, rest) = split_digits(after);
+            if digits.is_empty() {
+                return None;
+            }
+            // Saturates far past any digit count a document can hold, so the sign of `scale` stays exact.
+            let magnitude = digits.iter().fold(0i64, |acc, d| {
+                acc.saturating_mul(10).saturating_add(i64::from(d - b'0'))
+            });
+            (if minus { -magnitude } else { magnitude }, rest)
+        }
+        _ => (0, rest),
+    };
+    if !rest.is_empty() {
+        return None;
+    }
+    // The value is `digits * 10^(exponent - frac.len())`, `digits` being `int` then `frac`.
+    let digits = || int.iter().chain(frac).map(|d| d - b'0');
+    let total = int.len().saturating_add(frac.len());
+    let leading = digits().take_while(|d| *d == 0).count();
+    if leading == total {
+        return Some(0);
+    }
+    if negative {
+        return None;
+    }
+    // Trailing zeros move into the exponent; what is left ends in a non-zero digit, so a negative scale is a
+    // fraction.
+    let trailing = digits().rev().take_while(|d| *d == 0).count();
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let scale = exponent
+        .saturating_sub(count(frac.len()))
+        .saturating_add(count(trailing));
+    if scale < 0 {
+        return None;
+    }
+    let significant = total - leading - trailing;
+    // u64::MAX has 20 digits: a whole number with more is past it (and past usize::MAX).
+    if count(significant).saturating_add(scale) > 20 {
+        return Some(usize::MAX);
+    }
+    let exact = digits()
+        .skip(leading)
+        .take(significant)
+        .try_fold(0u64, |n, d| n.checked_mul(10)?.checked_add(u64::from(d)))
+        .and_then(|n| {
+            u32::try_from(scale)
+                .ok()
+                .and_then(|s| 10u64.checked_pow(s))
+                .and_then(|power| n.checked_mul(power))
+        });
+    Some(
+        exact
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(usize::MAX),
+    )
 }
 
 /// Reads the settings object and validates its input budget. Blank input and `null` use the defaults.
