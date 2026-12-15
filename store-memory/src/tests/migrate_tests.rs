@@ -185,6 +185,55 @@ fn a_whole_number_budget_is_exact_and_one_past_f64_saturates() {
     assert_eq!(again.budget, usize::MAX);
 }
 
+/// Every spelling of the schema's integer: fraction and exponent cancel exactly; zero, negatives and real
+/// fractions are refused.
+#[test]
+fn every_spelling_of_a_whole_number_is_read_exactly() {
+    for (number, budget) in [
+        ("1", 1),
+        ("0.5e1", 5),
+        ("100e-2", 1),
+        ("1.25e2", 125),
+        ("12.50e1", 125),
+        ("1E+3", 1000),
+        ("1e-0", 1),
+        ("4096.000", 4096),
+        ("0.016777216e9", 16_777_216),
+        ("167772160000e-4", 16_777_216),
+    ] {
+        let bag = format!(r#"{{"input_budget_bytes":{number}}}"#);
+        let settled = settle(bag.as_bytes()).expect("a whole number is a budget");
+        assert_eq!(settled.budget, budget, "{number}");
+    }
+    for number in [
+        "0", "-0", "0.0", "-0.0", "0e5", "0e-400", "-1", "-1e400", "-1.0", "1.25e1", "1000e-4",
+        "1e-1", "1e-400", "0.1",
+    ] {
+        let bag = format!(r#"{{"input_budget_bytes":{number}}}"#);
+        let fail = settle(bag.as_bytes()).expect_err("not a positive whole number");
+        assert_eq!(fail.code(), refused::R_CONFIG, "{number}");
+    }
+}
+
+/// The lexeme reader follows RFC 8259's grammar itself, so it never trusts a lexeme the parser let through.
+#[test]
+fn the_lexeme_reader_refuses_what_rfc_8259_refuses() {
+    for lexeme in [
+        "", "-", "+1", "01", "-01", "1.", ".5", "1e", "1e+", "1.e3", "1x", "1 ", "0x10", "1e3.0",
+        "--1",
+    ] {
+        assert_eq!(whole_lexeme(lexeme.as_bytes()), None, "{lexeme:?}");
+    }
+    assert_eq!(whole_lexeme(b"0"), Some(0));
+    assert_eq!(whole_lexeme(b"18446744073709551616"), Some(usize::MAX));
+    let exact = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    assert_eq!(
+        whole_lexeme(b"1e19"),
+        Some(exact(10_000_000_000_000_000_000))
+    );
+    assert_eq!(whole_lexeme(b"1e20"), Some(usize::MAX));
+}
+
 #[test]
 fn a_dropped_key_is_named_escaped_so_it_cannot_forge_a_log_line() {
     let settled = settle(b"{\"a\\nWARN forged\\u001b[31m\":1}").expect("converts");
