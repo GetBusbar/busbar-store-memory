@@ -128,6 +128,112 @@ fn a_whole_number_budget_in_any_json_spelling_is_the_schemas_integer() {
     }
 }
 
+/// Issue #6: a fraction is a fraction however close to a whole number binary64 would round it.
+#[test]
+fn a_fraction_next_to_a_whole_number_is_refused_not_rounded() {
+    for number in [
+        "9007199254740992.5",
+        "16777216.00000000000000001",
+        "16777215.99999999999999999",
+        "18446744073709551616.5",
+        "1.000000000000000000001e20",
+        "33554432.000000000000000000000000001e0",
+    ] {
+        let bag = format!(r#"{{"input_budget_bytes":{number}}}"#);
+        let fail = settle(bag.as_bytes()).expect_err("a fraction is not a budget");
+        assert_eq!(fail.code(), refused::R_CONFIG, "{number}");
+        assert!(
+            fail.text()
+                .contains("input_budget_bytes must be a positive integer"),
+            "{number}: {}",
+            fail.text()
+        );
+    }
+}
+
+/// Issue #6: a whole number is read exactly, past 2^53 too, and one past `f64` saturates like one past usize.
+#[test]
+fn a_whole_number_budget_is_exact_and_one_past_f64_saturates() {
+    let exact = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    for (number, budget) in [
+        ("123456789012345678e1", exact(1_234_567_890_123_456_780)),
+        ("9007199254740993", exact(9_007_199_254_740_993)),
+        ("9007199254740993.000", exact(9_007_199_254_740_993)),
+        ("18446744073709551615", exact(u64::MAX)),
+        ("1e400", usize::MAX),
+        ("1E500", usize::MAX),
+        ("1.5e400", usize::MAX),
+        ("1e99999999999999999999999999", usize::MAX),
+    ] {
+        let bag = format!(r#"{{"input_budget_bytes":{number}}}"#);
+        let settled = settle(bag.as_bytes()).expect("a whole number is a budget");
+        assert_eq!(settled.budget, budget, "{number}");
+        assert_eq!(settled.canonical, None, "{number}");
+        assert!(budget_floor(settled.budget).is_ok(), "{number}");
+        let (parsed, _) = parse(bag.as_bytes()).expect("parses");
+        assert_eq!(parsed, budget, "{number}");
+    }
+    // A 1.5.x bag keeps such a budget, lexeme verbatim, and the canonical bag is a fixed point.
+    let settled = settle(br#"{"token":"x","input_budget_bytes":1e400}"#).expect("converts");
+    assert_eq!(settled.budget, usize::MAX);
+    assert_eq!(
+        settled.canonical.as_deref(),
+        Some(&br#"{"input_budget_bytes":1e400}"#[..])
+    );
+    let again = settle(settled.canonical.as_deref().expect("converted")).expect("accepted");
+    assert_eq!(again.canonical, None);
+    assert_eq!(again.budget, usize::MAX);
+}
+
+/// Every spelling of the schema's integer: fraction and exponent cancel exactly; zero, negatives and real
+/// fractions are refused.
+#[test]
+fn every_spelling_of_a_whole_number_is_read_exactly() {
+    for (number, budget) in [
+        ("1", 1),
+        ("0.5e1", 5),
+        ("100e-2", 1),
+        ("1.25e2", 125),
+        ("12.50e1", 125),
+        ("1E+3", 1000),
+        ("1e-0", 1),
+        ("4096.000", 4096),
+        ("0.016777216e9", 16_777_216),
+        ("167772160000e-4", 16_777_216),
+    ] {
+        let bag = format!(r#"{{"input_budget_bytes":{number}}}"#);
+        let settled = settle(bag.as_bytes()).expect("a whole number is a budget");
+        assert_eq!(settled.budget, budget, "{number}");
+    }
+    for number in [
+        "0", "-0", "0.0", "-0.0", "0e5", "0e-400", "-1", "-1e400", "-1.0", "1.25e1", "1000e-4",
+        "1e-1", "1e-400", "0.1",
+    ] {
+        let bag = format!(r#"{{"input_budget_bytes":{number}}}"#);
+        let fail = settle(bag.as_bytes()).expect_err("not a positive whole number");
+        assert_eq!(fail.code(), refused::R_CONFIG, "{number}");
+    }
+}
+
+/// The lexeme reader follows RFC 8259's grammar itself, so it never trusts a lexeme the parser let through.
+#[test]
+fn the_lexeme_reader_refuses_what_rfc_8259_refuses() {
+    for lexeme in [
+        "", "-", "+1", "01", "-01", "1.", ".5", "1e", "1e+", "1.e3", "1x", "1 ", "0x10", "1e3.0",
+        "--1",
+    ] {
+        assert_eq!(whole_lexeme(lexeme.as_bytes()), None, "{lexeme:?}");
+    }
+    assert_eq!(whole_lexeme(b"0"), Some(0));
+    assert_eq!(whole_lexeme(b"18446744073709551616"), Some(usize::MAX));
+    let exact = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    assert_eq!(
+        whole_lexeme(b"1e19"),
+        Some(exact(10_000_000_000_000_000_000))
+    );
+    assert_eq!(whole_lexeme(b"1e20"), Some(usize::MAX));
+}
+
 #[test]
 fn a_dropped_key_is_named_escaped_so_it_cannot_forge_a_log_line() {
     let settled = settle(b"{\"a\\nWARN forged\\u001b[31m\":1}").expect("converts");
