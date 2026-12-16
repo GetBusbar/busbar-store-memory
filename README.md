@@ -1,66 +1,118 @@
-<!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-store-memory
 
-First-party signed kind:store plugin cdylib: the in-memory store, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/.
+The ephemeral in-memory `kind: store` backend for Busbar 1.6.0. It is linked into the default Busbar 1.6.0 distribution. Core-only builds can load it as a signed drop-in plugin instead.
 
-| kind | alias | crate | busbar | license |
+| Kind | Module / Alias | Crate | Busbar | License |
 |---|---|---|---|---|
-| `store` | `memory` | `busbar-store-memory-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `store` | `memory` (canonical: `busbar-store-memory`) | `busbar-store-memory` (logic, rlib) · `busbar-store-memory-plugin` (drop-in cdylib) | 1.6.0+ | Apache-2.0 |
 
-<!-- fleet:header:end -->
+[Busbar](https://github.com/GetBusbar/busbar) · [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)
 
-## What it is for
+## Overview
 
-`busbar-store-memory` is a `kind: store` busbar plugin on the MIN-3 SDK.
+`busbar-store-memory` is a `kind: store` plugin built on the MIN-3 plugin SDK (`busbar-plugin-sdk`). It runs the neutral store primitives and reports facts back to core. It does not interpret domain data.
 
-Everything it holds is in RAM and lost on restart (it declares `FB_EPHEMERAL`, and `info` answers
-`DUR_EPHEMERAL`). The plugin runs the neutral primitives and reports facts: coherent reads, ordered
-generation-checked scan pages, the atomic commit (STORE-TRANSACTIONS M1: slot record, fences, time guard,
-predicates, mutations) and an authoritative clock. Values are opaque and wiped when dropped. Core owns
-credentials, accounting, claims, collection relationships, retention, fencing and retries; this backend
-does not interpret their schemas and decodes no control record.
+| Property | Behavior |
+|---|---|
+| Durability | Ephemeral. Everything lives in RAM and is lost on restart. The plugin declares `FB_EPHEMERAL`, and `info` answers `DUR_EPHEMERAL`. |
+| Primitives | `read`, `scan`, `commit`, `clock`, `info` |
+| Reads | Coherent reads over the current dataset. |
+| Scans | Scans return ordered pages. A continuation is checked against the dataset generation. If the request sets `SCAN_FLAG_ALLOW_CHANGE`, the continuation may cross a generation change even when the request supplies a generation. |
+| Commit | Atomic commit (STORE-TRANSACTIONS M1) covering the slot record, fences, time guard, predicates and mutations. |
+| Clock | Authoritative store clock. |
+| Values | Opaque to the store. Values are wiped when dropped. |
+| Identity | Each open creates fresh nonzero dataset, atomic-domain and clock identities. A fresh process starts empty, so there is never older data to convert or refuse. |
+| Slot rows | Slot rows are stored beside records, never inside them. A `DeleteRange` on the slot namespace removes the targeted writer's slot rows and leaves ordinary records intact. |
+| Request bound | `max_out` is 16777216 bytes (16 MiB). Core sizes one commit up to this bound. |
 
-Each open creates fresh nonzero dataset, atomic-domain and clock identities, so a fresh process starts empty
-and there is nothing older to convert or refuse. Slot rows live beside the records, never in them, and a
-`DeleteRange` on the slot namespace is the per-writer delete.
+Core owns credentials, accounting, claims, collection relationships, retention, fencing and retries. This backend does not interpret their schemas and does not decode any control record.
 
-## Config
+## Configuration (Busbar 1.6.0)
 
-Configured under `memory` or its canonical name `busbar-store-memory`.
+The default Busbar 1.6.0 binary links this store, so no plugin directory is needed. Configure it under `memory` or its canonical name `busbar-store-memory`:
 
-Blank settings, `null` and `{}` use host resource admission. The optional positive `input_budget_bytes`
-setting is the most request bytes one `read`, `scan` or `commit` accepts. It may not be below the store's
-`max_out` (16777216, 16 MiB): core sizes one commit up to that bound, so `open` and `check` refuse a smaller budget
-as config, naming both numbers, and the settings schema states that minimum. No secret references are required.
+```yaml
+store:
+  memory: {}
+```
 
-The store converts its own settings in `open` on every load path (boot, reload, admin install): a bag
-written by 1.5.5 was never read, so every key in it except `input_budget_bytes` is dropped with one log line
-naming the key, never its value; a budget in that bag below `max_out` is dropped too, with its line,
-so an upgraded config always opens; and the canonical bag goes back to core through `Open::settled`. Opening the
-canonical bag changes nothing (`src/migrate.rs`).
+Blank settings, `null` and `{}` all use host resource admission. To cap request size, set `input_budget_bytes`:
 
-## Versioning
+```yaml
+store:
+  memory:
+    input_budget_bytes: 33554432   # 32 MiB; must be >= 16777216
+```
 
-This plugin is versioned independently of busbar: **v1.6.0** here, and it requires **busbar
-1.6.0+**, the release whose store interface it implements. Nothing is persisted, so there is no
-database to upgrade.
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `input_budget_bytes` | positive integer | unset (host resource admission) | The maximum request bytes that one `read`, `scan` or `commit` accepts. It must be at least `max_out` (16777216, 16 MiB). `open` and `check` refuse a smaller value as a config error that names both numbers. |
 
-## Build
+No secret references are required. The settings schema is [`store-memory/src/settings.schema.json`](store-memory/src/settings.schema.json), and it states the minimum.
 
-CI builds the release cdylib in its own step with `--features dropped-in` on the
-`busbar-store-memory-plugin` package. `dropped-in` puts the `busbar_plugin` symbol (`export!`) in the
-cdylib; a build that links the logic crate as a row carries no export symbol.
+### Signed drop-in (core-only builds)
 
-## Tests
+Builds that do not link the store can load it as a signed plugin. Place the **signed plugin tarball** in `plugins.dir` and enable plugin loading:
 
-The workspace tests need no server and no environment variable, so nothing is skipped locally or in CI: a
-failing test fails the build in both. `testing/conformance/cases.toml` is the data busbar-release's `busbar-plugin-conformance`
-runner drives the built cdylib with (CI job `conformance-kind`).
+```yaml
+plugins:
+  enabled: true
+  dir: plugins
 
-## Differences from 1.5.5
+store:
+  memory: {}
+```
 
-The plugin implements the MIN-3 store kind (`plugin!(Store, ..)`): no door function, no Statement
-rendering, no typed Store backend. Domain operations run in core over the shared persistence owners.
+The [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md) covers signing, verification and loading.
+
+## Upgrading from 1.5.5
+
+The 1.5.5 store never persisted anything, so there is no database to migrate. The store converts its own settings in `open` on every load path: boot, reload and admin install. The rules are in [`store-memory/src/migrate.rs`](store-memory/src/migrate.rs):
+
+- **Unknown keys:** A settings bag written for 1.5.5 was never read. Every key in it except `input_budget_bytes` is dropped, with one log line per key that names the key only.
+- **Below-floor budget:** An `input_budget_bytes` below `max_out` is dropped so that an upgraded config always opens. Its warning names the rejected value and `max_out`.
+- **Malformed budget:** A malformed `input_budget_bytes` fails parsing before any cleanup, and `open` refuses it as config.
+- **Settled bag:** The canonical bag goes back to core through `Open::settled`. Opening an already-canonical bag changes nothing.
+
+<details><summary>Differences from Busbar 1.5.5</summary>
+
+- The plugin implements the MIN-3 store kind (`plugin!(Store, ..)`). It has no door function, no Statement rendering and no typed Store backend.
+- Domain operations run in core over the shared persistence owners. The store only runs the neutral `read`, `scan`, `commit`, `clock` and `info` primitives.
+
+</details>
+
+### Versioning
+
+This plugin is versioned independently of Busbar. It is **v1.6.0** and requires **Busbar 1.6.0+**, the release whose store interface it implements.
+
+## Building & Testing
+
+This workspace has two crates:
+
+- `store-memory` (`busbar-store-memory`): the logic and its plugin header (`PLUGIN`). It is an rlib that exports no symbol.
+- `store-memory-plugin` (`busbar-store-memory-plugin`): a thin cdylib that packages the same header. The `dropped-in` feature exports it as `busbar_plugin`. A build that links the logic crate carries no export symbol.
+
+The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
+
+### Workspace tests
+
+```sh
+cargo test --workspace
+```
+
+These tests are self-contained and need no server, no environment variable and no prebuilt cdylib. The wire golden test, [`store-memory-plugin/tests/wire_golden.rs`](store-memory-plugin/tests/wire_golden.rs), calls the linked `busbar_store_memory::PLUGIN` directly through the SDK's host side. It compares the result against [`store-memory-plugin/tests/wire_golden.txt`](store-memory-plugin/tests/wire_golden.txt).
+
+### Drop-in cdylib and conformance
+
+Build the drop-in image as a release library with the export feature enabled:
+
+```sh
+cargo build --release -p busbar-store-memory-plugin --features dropped-in
+```
+
+Conformance runs as a separate step against that built cdylib, not as part of `cargo test`. The package declares the cdylib as a test artifact under `BUSBAR_PLUGIN_CDYLIB`. [`testing/conformance/cases.toml`](testing/conformance/cases.toml) and [`testing/conformance/suites.tsv`](testing/conformance/suites.tsv) hold the case data that Busbar's plugin conformance runner drives the image with.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 ## License
 
