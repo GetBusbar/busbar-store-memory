@@ -68,6 +68,35 @@ fn a_canonical_bag_answers_nothing_so_the_converted_one_is_a_fixed_point() {
 }
 
 #[test]
+fn a_malformed_bag_never_echoes_a_token_value_in_its_refusal() {
+    for bag in [
+        &br#"{"token":"s3cr3t-sentinel",}"#[..],
+        br#"{"token":"s3cr3t-sentinel" "x":1}"#,
+        br#"{"token":"s3cr3t-sentinel"}}"#,
+        br#"{"token":s3cr3t-sentinel}"#,
+        br#"{"token":"s3cr3t\q-sentinel"}"#,
+        br#"{"token":"s3cr3t-sentinel"#,
+        b"{\"token\":\"s3cr3t-sentinel\",\n}",
+    ] {
+        let fail = settle(bag).expect_err("malformed JSON is refused");
+        assert_eq!(
+            fail.code(),
+            refused::R_CONFIG,
+            "{}",
+            String::from_utf8_lossy(bag)
+        );
+        let text = fail.text();
+        assert!(text.contains("invalid memory plugin config"), "{text}");
+        for fragment in ["s3cr3t", "cr3t", "sentinel", "\"token\""] {
+            assert!(
+                !text.contains(fragment),
+                "refusal echoes input {fragment:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_bad_bag_is_refused_as_config_naming_what_was_wrong() {
     for (bag, reason) in [
         (&b"{"[..], "invalid memory plugin config"),
