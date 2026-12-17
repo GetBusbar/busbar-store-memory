@@ -61,6 +61,7 @@ struct Scratch {
     put_counts: HashMap<[u8; 16], usize>,
     puts: Vec<Staged>,
     first: Vec<(Vec<u8>, Value)>,
+    tables: Vec<([u8; 16], Table)>,
 }
 
 impl Scratch {
@@ -72,11 +73,13 @@ impl Scratch {
         mut put_counts: HashMap<[u8; 16], usize>,
         mut puts: Vec<Staged>,
         mut first: Vec<(Vec<u8>, Value)>,
-        demand: (usize, usize, usize),
+        mut tables: Vec<([u8; 16], Table)>,
+        demand: (usize, usize, usize, usize),
     ) {
         put_counts.clear();
         puts.clear();
         first.clear();
+        tables.clear();
         self.put_counts = if demand.0 > 0 && put_counts.capacity().div_ceil(4) <= demand.0 {
             put_counts
         } else {
@@ -89,6 +92,11 @@ impl Scratch {
         };
         self.first = if demand.2 > 0 && first.capacity().div_ceil(4) <= demand.2 {
             first
+        } else {
+            Vec::new()
+        };
+        self.tables = if demand.3 > 0 && tables.capacity().div_ceil(4) <= demand.3 {
+            tables
         } else {
             Vec::new()
         };
@@ -554,6 +562,7 @@ impl Engine {
             mut put_counts,
             mut puts,
             mut first,
+            mut tables,
         } = std::mem::take(&mut state.scratch);
         // Whether a delete or range delete came earlier in this commit: after one, a PUT cannot count on its table
         // still holding its key when it is applied, so it stages its own copy (`owned_key`).
@@ -595,22 +604,25 @@ impl Engine {
             new_tables += 1;
         }
         state.records.try_reserve(new_tables).map_err(|_| limit())?;
+        tables.try_reserve(new_tables).map_err(|_| limit())?;
         if !first.is_empty() {
-            state
-                .records
-                .entry(wire::GENERATION_NS)
-                .or_default()
-                .try_reserve(first.len())
-                .map_err(|_| limit())?;
+            if let Some(table) = state.records.get_mut(&wire::GENERATION_NS) {
+                table.try_reserve(first.len()).map_err(|_| limit())?;
+            } else {
+                let mut table = Table::default();
+                table.try_reserve(first.len()).map_err(|_| limit())?;
+                tables.push((wire::GENERATION_NS, table));
+            }
         }
         for (ns, &count) in &put_counts {
             if count > 0 {
-                state
-                    .records
-                    .entry(*ns)
-                    .or_default()
-                    .try_reserve(count)
-                    .map_err(|_| limit())?;
+                if let Some(table) = state.records.get_mut(ns) {
+                    table.try_reserve(count).map_err(|_| limit())?;
+                } else {
+                    let mut table = Table::default();
+                    table.try_reserve(count).map_err(|_| limit())?;
+                    tables.push((*ns, table));
+                }
             }
         }
         if let Some((index, seq)) = slotted {
@@ -622,8 +634,17 @@ impl Engine {
             };
             state.record(writer, index, row)?;
         }
+        let staged_table_count = tables.len();
+        for (ns, table) in tables.drain(..) {
+            state.records.entry(ns).or_insert(table);
+        }
         // Measure occupied staging before draining it into the records.
-        let demand = (put_counts.len(), puts.len(), first.len());
+        let demand = (
+            put_counts.len(),
+            puts.len(),
+            first.len(),
+            staged_table_count,
+        );
         let mut staged = puts.drain(..);
         for m in mutations {
             match m.tag {
@@ -702,7 +723,7 @@ impl Engine {
                 state.records.remove(ns);
             }
         }
-        state.scratch.keep(put_counts, puts, first, demand);
+        state.scratch.keep(put_counts, puts, first, tables, demand);
         Ok(answer(verdict.code()))
     }
 }
