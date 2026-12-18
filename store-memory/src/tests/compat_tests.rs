@@ -2,48 +2,84 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The engine's tests drive it with request bytes, as core sends them: these entries decode them as the SDK's store
-//! adapter does (its budget first, then the views) and hand the answer to the writer a test opens at its size, so
-//! the tests read the same records the image answers.
+//! adapter does (its budget first, then the views). Tests inspect the original SDK replies and their reservations.
+
+use std::cell::Cell;
+use std::ops::{Deref, DerefMut};
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::kinds::store::plumbing::{try_decode_commit, CommitErr, PrepareErr};
-use busbar_plugin_sdk::records::{Records, Writer};
+use busbar_plugin_sdk::records::Records;
 use busbar_plugin_sdk::store as wire;
 use busbar_plugin_sdk::typed::store::{Read, Rows, Scan, Values};
 
 use crate::engine::Engine;
 
-fn reopen<W: Writer>(bytes: &[u8], open: impl FnOnce(usize) -> W) -> Result<W, Fail> {
-    let mut out = open(bytes.len());
-    for rec in Records::new(bytes) {
-        let rec = rec?;
-        out.put(rec.tag, rec.body)?;
+thread_local! {
+    static RESERVATIONS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Intercept every reserve on the SDK writer and forward all other operations unchanged.
+pub(super) struct Observed<'a, T>(pub(super) &'a mut T);
+
+impl<T> Deref for Observed<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0
     }
-    Ok(out)
+}
+
+impl<T> DerefMut for Observed<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0
+    }
+}
+
+impl Observed<'_, Values> {
+    pub(super) fn reserve(&mut self, bytes: usize) {
+        observe_reservation(self.0.bytes(), bytes);
+        self.0.reserve(bytes);
+    }
+}
+
+impl Observed<'_, Rows> {
+    pub(super) fn reserve(&mut self, bytes: usize) {
+        observe_reservation(self.0.bytes(), bytes);
+        self.0.reserve(bytes);
+    }
+}
+
+fn observe_reservation(written: &[u8], bytes: usize) {
+    assert!(written.is_empty(), "reserve before writing the reply");
+    RESERVATIONS.with(|calls| calls.set((calls.get().0 + 1, bytes)));
+}
+
+fn check_reservation(bytes: &[u8]) {
+    assert_eq!(
+        RESERVATIONS.take(),
+        (1, bytes.len()),
+        "reserve the original reply once at its serialized size"
+    );
 }
 
 impl Engine {
-    pub(crate) fn read_req<W: Writer>(
-        &self,
-        req: &[u8],
-        now: impl FnOnce() -> u64,
-        open: impl FnOnce(usize) -> W,
-    ) -> Result<W, Fail> {
+    pub(crate) fn read_req(&self, req: &[u8], now: impl FnOnce() -> u64) -> Result<Values, Fail> {
         self.admit(req.len())?;
         let mut out = Values::new();
+        RESERVATIONS.set((0, 0));
         self.read(&Read::parse(req)?, now, &mut out)?;
-        reopen(out.bytes(), open)
+        check_reservation(out.bytes());
+        Ok(out)
     }
 
-    pub(crate) fn scan_req<W: Writer>(
-        &self,
-        req: &[u8],
-        open: impl FnOnce(usize) -> W,
-    ) -> Result<W, Fail> {
+    pub(crate) fn scan_req(&self, req: &[u8]) -> Result<Rows, Fail> {
         self.admit(req.len())?;
         let mut out = Rows::new();
+        RESERVATIONS.set((0, 0));
         self.scan(&Scan::parse(req)?, &mut out)?;
-        reopen(out.bytes(), open)
+        check_reservation(out.bytes());
+        Ok(out)
     }
 
     pub(crate) fn commit_req(

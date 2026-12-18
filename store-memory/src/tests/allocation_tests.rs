@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Refuse immediately before the adapter's retained-value allocation. This proves the
+//! Refuse immediately before a retained-value or slot allocation. This proves the
 //! caller's no-effect failure path, not an actual OS allocation denial.
 
 use super::*;
@@ -11,6 +11,14 @@ use std::cell::Cell;
 
 thread_local! {
     static COPIES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    static REFUSE_SLOTS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn reserve_slots() -> Result<(), Fail> {
+    if REFUSE_SLOTS.take() {
+        return Err(limit());
+    }
+    Ok(())
 }
 
 struct Refusal(Option<usize>);
@@ -94,6 +102,26 @@ fn request(slot: u32, replacements: bool) -> Reply {
     }
     request.put(wire::tag::RESULT, b"result").unwrap();
     request
+}
+
+#[test]
+fn a_failed_first_slot_reservation_leaves_no_writer_or_mutation() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    let req = request(3, false);
+    REFUSE_SLOTS.set(true);
+    let fail = engine
+        .commit_req(req.as_bytes(), [8; 32], || 100)
+        .unwrap_err();
+    assert_eq!(fail.code(), failed::F_LIMIT);
+    {
+        let state = engine.guard().unwrap();
+        assert!(!state.slots.contains_key(&WRITER));
+        assert!(state.records.is_empty());
+        assert_eq!(state.metadata_generation, 0);
+    }
+    let retry = engine.commit_req(req.as_bytes(), [8; 32], || 101).unwrap();
+    assert_eq!((retry.code, retry.observed_at), (wire::COMMIT_APPLIED, 101));
+    assert_eq!(engine.guard().unwrap().slot_row(WRITER, 3).unwrap().seq, 1);
 }
 
 #[test]

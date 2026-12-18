@@ -161,14 +161,6 @@ fn fp_of(bytes: &[u8]) -> [u8; 32] {
     fp
 }
 
-/// The engine's writer for a `read` or `scan` answer; the size it is opened with must be the answer's own.
-fn opened(asked: &mut usize) -> impl FnOnce(usize) -> Reply + '_ {
-    move |bytes| {
-        *asked = bytes;
-        Reply::with_capacity(bytes)
-    }
-}
-
 fn try_commit(e: &Engine, c: &Candidate, now: u64) -> Result<wire::Committed, Fail> {
     let bytes = encode(c);
     let done = e.commit_req(&bytes, fp_of(&bytes), || now)?;
@@ -207,16 +199,8 @@ fn read_at(
         w.put_pod_tail(wire::tag::ADDRESS, &wire::AddressRec { namespace: ns }, key)
             .unwrap();
     }
-    let mut asked = 0;
-    let out = e
-        .read_req(w.as_bytes(), || now, opened(&mut asked))
-        .expect("the read answers");
-    assert_eq!(
-        asked,
-        out.len(),
-        "the answer is allocated once, at its size"
-    );
-    let mut recs = Records::new(out.as_bytes());
+    let out = e.read_req(w.as_bytes(), || now).expect("the read answers");
+    let mut recs = Records::new(out.bytes());
     let done = recs
         .next_rec()
         .unwrap()
@@ -306,14 +290,8 @@ fn scan_request(head: &wire::ScanHead, prefix: &[u8], after: Option<&[u8]>) -> V
 
 /// Runs one raw scan request and decodes its page.
 fn scan_page(e: &Engine, request: &[u8]) -> Result<Page, Fail> {
-    let mut asked = 0;
-    let out = e.scan_req(request, opened(&mut asked))?;
-    assert_eq!(
-        asked,
-        out.len(),
-        "the answer is allocated once, at its size"
-    );
-    let mut recs = Records::new(out.as_bytes());
+    let out = e.scan_req(request)?;
+    let mut recs = Records::new(out.bytes());
     let done = recs
         .next_rec()
         .unwrap()
@@ -801,6 +779,20 @@ fn a_read_of_more_addresses_than_fit_on_the_stack_answers_each_in_order() {
 }
 
 #[test]
+fn read_sizing_stops_at_the_first_record_over_the_reply_limit() {
+    use crate::engine::{read_room, OUT_MAX};
+    use busbar_plugin_sdk::fail::failed;
+
+    let value = vec![0; OUT_MAX / 2];
+    let values = [Some(value.as_slice()); 2]
+        .into_iter()
+        .chain(std::iter::from_fn(|| {
+            panic!("sizing continued past the limit")
+        }));
+    assert_eq!(read_room(values).unwrap_err().code(), failed::F_LIMIT);
+}
+
+#[test]
 fn a_read_longer_than_its_stack_places_writes_exactly_the_answer_it_sized() {
     let e = engine();
     let seeded: [(&[u8], &[u8]); 3] = [(b"k0", b"zero"), (b"empty", b""), (b"k2", b"two-two")];
@@ -825,7 +817,7 @@ fn a_read_longer_than_its_stack_places_writes_exactly_the_answer_it_sized() {
             .unwrap();
         assert_eq!(
             out.bytes().len(),
-            crate::engine::read_room(want.iter().map(Option::as_deref)),
+            crate::engine::read_room(want.iter().map(Option::as_deref)).unwrap(),
             "{count} addresses: the answer is the size it reserved"
         );
     }
@@ -863,6 +855,22 @@ fn scan_orders_raw_bytes_and_continues_after_an_exclusive_cursor() {
     assert_eq!((tail.continuation, tail.next), (wire::SCAN_EXHAUSTED, None));
     let prefixed = scan(&e, b"a", None, 10);
     assert_eq!(prefixed.rows.len(), 2);
+}
+
+#[test]
+fn a_prefixed_scan_seeks_past_a_cursor_inside_or_outside_the_prefix() {
+    let e = engine();
+    seed(&e, &[b"a", b"pa", b"pc", b"z"]);
+    for (cursor, want) in [
+        (b"a".as_slice(), vec![b"pa", b"pc"]),
+        (b"pb", vec![b"pc"]),
+        (b"z", vec![]),
+    ] {
+        let page = try_scan(&e, NS, b"p", Some(cursor), Some(1), 10, u64::MAX).unwrap();
+        let keys: Vec<_> = page.rows.iter().map(|(key, _)| key.as_slice()).collect();
+        assert_eq!(keys, want);
+        assert_eq!(page.continuation, wire::SCAN_EXHAUSTED);
+    }
 }
 
 #[test]
@@ -1155,11 +1163,11 @@ fn a_read_or_scan_over_the_input_budget_is_refused() {
     let read = read_request(DATASET, &[b"k"]);
     let tight = Engine::new(DATASET, ATOMIC, AUTHORITY, read.len());
     assert!(
-        tight.read_req(&read, || 1, Reply::with_capacity).is_ok(),
+        tight.read_req(&read, || 1).is_ok(),
         "exactly the budget is accepted"
     );
     let longer = read_request(DATASET, &[b"k", b"l"]);
-    let refused = tight.read_req(&longer, || 1, Reply::with_capacity).err();
+    let refused = tight.read_req(&longer, || 1).err();
     assert!(is_invalid(&refused.expect("refused")));
     let scan = scan_request(&scan_head(DATASET, 0, 0), b"", None);
     let tight = Engine::new(DATASET, ATOMIC, AUTHORITY, scan.len());
@@ -1178,7 +1186,7 @@ fn a_read_or_scan_for_another_dataset_is_refused() {
     let e = engine();
     seed(&e, &[b"k"]);
     let read = read_request([1; 16], &[b"k"]);
-    let refused = e.read_req(&read, || 1, Reply::with_capacity).err();
+    let refused = e.read_req(&read, || 1).err();
     assert!(is_invalid(&refused.expect("refused")));
     let scan = scan_request(&scan_head([1; 16], 0, 0), b"", None);
     assert!(is_invalid(&scan_page(&e, &scan).err().expect("refused")));
@@ -1345,9 +1353,7 @@ fn a_time_guard_with_an_undefined_flag_is_malformed_and_a_disabled_bound_is_igno
         },
     )
     .unwrap();
-    assert!(e
-        .read_req(w.as_bytes(), || 100, Reply::with_capacity)
-        .is_err());
+    assert!(e.read_req(w.as_bytes(), || 100).is_err());
     let mut c = candidate(2, 1, vec![put(b"x", b"y")]);
     c.slot = 1;
     c.guard = guarded(4, 0, 0);
@@ -1385,9 +1391,7 @@ fn metric_records_in_a_read_or_scan_are_skipped() {
         b"k",
     )
     .unwrap();
-    assert!(e
-        .read_req(w.as_bytes(), || 100, Reply::with_capacity)
-        .is_ok());
+    assert!(e.read_req(w.as_bytes(), || 100).is_ok());
     let mut w = Reply::new();
     w.put_pod(wire::tag::SCAN_HEAD, &scan_head(DATASET, 0, 0))
         .unwrap();
@@ -1441,10 +1445,7 @@ fn a_malformed_read_or_scan_stream_is_refused() {
         ),
     ];
     for (case, request) in reads {
-        assert!(
-            e.read_req(&request, || 100, Reply::with_capacity).is_err(),
-            "{case}"
-        );
+        assert!(e.read_req(&request, || 100).is_err(), "{case}");
     }
     let scans = [
         (
@@ -1485,12 +1486,24 @@ fn a_commit_cut_at_either_native_write_point_leaves_none_or_all_of_it() {
         cut::arm(CUT, writes);
         let lost = try_commit(&e, &c, 100).expect_err("the cut commit's answer is lost");
         assert_eq!(lost.code(), failed::F_UNAVAILABLE, "writes {writes}");
+        let check_state = |generation| {
+            let page = scan_page(&e, &scan_request(&scan_head(CUT, 0, 0), b"", None)).unwrap();
+            assert_eq!(page.generation, generation, "writes {writes}");
+            let expected = if generation == 0 {
+                vec![]
+            } else {
+                vec![(b"k".to_vec(), b"v".to_vec())]
+            };
+            assert_eq!(page.rows, expected, "writes {writes}");
+        };
+        check_state(writes as u64);
         let retried = commit(&e, &c, 200);
         assert_eq!(
             (retried.code, retried.observed_at),
             (wire::COMMIT_APPLIED, retry_observed_at),
             "writes {writes}"
         );
+        check_state(1);
     }
 }
 

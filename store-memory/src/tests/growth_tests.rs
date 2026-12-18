@@ -254,6 +254,68 @@ fn a_table_its_deletes_thin_gives_its_capacity_back() {
 }
 
 #[test]
+fn scans_reuse_the_key_index_until_a_key_changes() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    let page = |after: Option<&[u8]>| {
+        let mut request = Reply::new();
+        let flags = if after.is_some() {
+            wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_GENERATION
+        } else {
+            0
+        };
+        request
+            .put_pod(
+                wire::tag::SCAN_HEAD,
+                &wire::ScanHead {
+                    dataset: DATASET,
+                    namespace: NS,
+                    flags,
+                    generation: 2,
+                    max_rows: 1,
+                    max_bytes: u64::MAX,
+                },
+            )
+            .unwrap();
+        request.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+        if let Some(cursor) = after {
+            request.put(wire::tag::SCAN_AFTER, cursor).unwrap();
+        }
+        engine.scan_req(request.as_bytes()).unwrap();
+        engine.guard().unwrap().scan_indexes[&NS].keys.as_ptr()
+    };
+    let commit = |i: u64, put, delete| {
+        let done = engine
+            .commit_req(mutations(i, put, delete).as_bytes(), [i as u8; 32], || i)
+            .unwrap();
+        assert_eq!(done.code, wire::COMMIT_APPLIED);
+    };
+    commit(1, Some(1), None);
+    commit(2, Some(2), None);
+    let index = page(None);
+    assert_eq!(page(Some(&key(1))), index);
+    commit(3, Some(1), None);
+    assert_eq!(page(None), index, "overwrites preserve key order");
+    commit(4, Some(3), None);
+    assert!(!engine.guard().unwrap().scan_indexes.contains_key(&NS));
+    page(None);
+    commit(5, None, Some(1));
+    assert!(!engine.guard().unwrap().scan_indexes.contains_key(&NS));
+}
+
+#[test]
+fn an_exhausted_metadata_scan_counter_refuses_before_recording_a_verdict() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    engine.guard().unwrap().metadata_generation = u64::MAX;
+    let fail = engine
+        .commit_req(rolling(1).as_bytes(), [1; 32], || 1)
+        .unwrap_err();
+    assert_eq!(fail.code(), refused::R_INVALID);
+    let state = engine.guard().unwrap();
+    assert_eq!(state.metadata_generation, u64::MAX);
+    assert!(state.records.is_empty() && state.slots.is_empty());
+}
+
+#[test]
 fn an_exhausted_generation_refuses_the_commit_and_changes_nothing() {
     let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
     apply(&engine, 1);
@@ -284,7 +346,7 @@ fn an_exhausted_generation_refuses_the_commit_and_changes_nothing() {
 #[test]
 fn retention_boundary_uses_actual_container_capacity() {
     for below in [false, true] {
-        let mut counts: HashMap<[u8; 16], usize> = HashMap::default();
+        let mut counts: HashMap<[u8; 16], PutCount> = HashMap::default();
         counts.try_reserve(128).unwrap();
         let mut puts: Vec<Staged> = Vec::new();
         puts.try_reserve(128).unwrap();
@@ -316,7 +378,7 @@ fn retention_boundary_uses_actual_container_capacity() {
     }
     let mut scratch: Scratch = Scratch::default();
     scratch.keep(
-        HashMap::<[u8; 16], usize>::default(),
+        HashMap::<[u8; 16], PutCount>::default(),
         Vec::<Staged>::new(),
         Vec::<(Vec<u8>, Value)>::new(),
         Vec::<([u8; 16], Table)>::new(),
