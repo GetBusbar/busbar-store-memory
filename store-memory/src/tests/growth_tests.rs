@@ -290,29 +290,40 @@ fn retention_boundary_uses_actual_container_capacity() {
         puts.try_reserve(128).unwrap();
         let mut first: Vec<(Vec<u8>, Value)> = Vec::new();
         first.try_reserve(128).unwrap();
-        let original = (counts.capacity(), puts.capacity(), first.capacity());
+        let mut tables: Vec<([u8; 16], Table)> = Vec::new();
+        tables.try_reserve(128).unwrap();
+        let original = (
+            counts.capacity(),
+            puts.capacity(),
+            first.capacity(),
+            tables.capacity(),
+        );
         let demand = (
             original.0.div_ceil(4) - usize::from(below),
             original.1.div_ceil(4) - usize::from(below),
             original.2.div_ceil(4) - usize::from(below),
+            original.3.div_ceil(4) - usize::from(below),
         );
         let mut scratch: Scratch = Scratch::default();
-        scratch.keep(counts, puts, first, demand);
+        scratch.keep(counts, puts, first, tables, demand);
         let retained = (
             scratch.put_counts.capacity(),
             scratch.puts.capacity(),
             scratch.first.capacity(),
+            scratch.tables.capacity(),
         );
-        assert_eq!(retained, if below { (0, 0, 0) } else { original });
+        assert_eq!(retained, if below { (0, 0, 0, 0) } else { original });
     }
     let mut scratch: Scratch = Scratch::default();
     scratch.keep(
         HashMap::<[u8; 16], usize>::default(),
         Vec::<Staged>::new(),
         Vec::<(Vec<u8>, Value)>::new(),
-        (0, 0, 0),
+        Vec::<([u8; 16], Table)>::new(),
+        (0, 0, 0, 0),
     );
     assert_eq!(scratch.put_counts.capacity(), 0);
     assert_eq!(scratch.puts.capacity(), 0);
     assert_eq!(scratch.first.capacity(), 0);
+    assert_eq!(scratch.tables.capacity(), 0);
 }
