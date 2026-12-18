@@ -14,11 +14,11 @@
 //! WHAT EACH ENTRY COSTS. Nothing is kept per commit: a slot row is overwritten in place, a generation record is
 //! advanced in place, and the records are what core put and has not deleted. `read` is one lookup per address
 //! (two for a read of more than `INLINE_READ_ADDRESSES`, which keeps nothing per address) and `commit` one per
-//! condition and mutation, whatever the store holds or has ever held. `scan` and a range
-//! delete walk their namespace's whole table (a hash table has no order), which keeps the capacity of its
-//! largest size until its deletes empty it; nothing else depends on size.
+//! condition and mutation. A range delete walks its namespace's table. The first scan after a key change
+//! indexes that table in byte order. Later pages seek directly to the prefix or cursor.
 
 use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard};
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
@@ -48,17 +48,72 @@ type Staged = (Option<Vec<u8>>, Value);
 #[derive(Default)]
 struct State {
     records: HashMap<[u8; 16], Table>,
+    /// Scan token only. There is no generation record for the generation namespace itself.
+    metadata_generation: u64,
+    scan_indexes: HashMap<[u8; 16], ScanIndex>,
     /// writer -> one optional row per slot, grown to the highest slot used (below `MAX_SLOTS`).
     slots: HashMap<[u8; 16], Vec<Option<SlotRow>>>,
     /// The commit staging buffers, empty between commits and reused by the next one.
     scratch: Scratch,
 }
 
+/// Pack the ordered keys into one buffer so invalidating an index frees two allocations regardless
+/// of the key count. Values stay in the table, so overwrites can reuse the index.
+#[derive(Default)]
+struct ScanIndex {
+    bytes: Vec<u8>,
+    keys: Vec<Range<usize>>,
+}
+
+impl ScanIndex {
+    fn build(table: &Table) -> Result<Self, Fail> {
+        let mut heap = BinaryHeap::new();
+        heap.try_reserve_exact(table.len()).map_err(|_| limit())?;
+        let mut total = 0usize;
+        for key in table.keys() {
+            total = total.checked_add(key.len()).ok_or_else(limit)?;
+            heap.push(key.as_slice());
+        }
+        let mut index = Self::default();
+        index.bytes.try_reserve_exact(total).map_err(|_| limit())?;
+        index
+            .keys
+            .try_reserve_exact(table.len())
+            .map_err(|_| limit())?;
+        for key in heap.into_sorted_vec() {
+            let start = index.bytes.len();
+            index.bytes.extend_from_slice(key);
+            index.keys.push(start..index.bytes.len());
+        }
+        Ok(index)
+    }
+
+    fn key(&self, range: &Range<usize>) -> &[u8] {
+        &self.bytes[range.clone()]
+    }
+
+    fn matching(&self, prefix: &[u8], after: Option<&[u8]>) -> &[Range<usize>] {
+        let start = self.keys.partition_point(|range| {
+            let key = self.key(range);
+            key < prefix || after.is_some_and(|cursor| key <= cursor)
+        });
+        let tail = &self.keys[start..];
+        let end = tail.partition_point(|range| self.key(range).starts_with(prefix));
+        &tail[..end]
+    }
+}
+
+#[derive(Default)]
+struct PutCount {
+    inserts: usize,
+    deleted_before: bool,
+}
+
 /// One commit's staging: each mutated namespace's count of PUTs that can insert, the copies of the records it will keep, and the
 /// generation records of the namespaces it mutates for the first time.
 #[derive(Default)]
 struct Scratch {
-    put_counts: HashMap<[u8; 16], usize>,
+    put_counts: HashMap<[u8; 16], PutCount>,
     puts: Vec<Staged>,
     first: Vec<(Vec<u8>, Value)>,
     tables: Vec<([u8; 16], Table)>,
@@ -70,7 +125,7 @@ impl Scratch {
     /// A zero-demand or oversized buffer is dropped; keep itself never allocates or returns an error.
     fn keep(
         &mut self,
-        mut put_counts: HashMap<[u8; 16], usize>,
+        mut put_counts: HashMap<[u8; 16], PutCount>,
         mut puts: Vec<Staged>,
         mut first: Vec<(Vec<u8>, Value)>,
         mut tables: Vec<([u8; 16], Table)>,
@@ -180,13 +235,16 @@ fn owned_key(
 
 /// The bytes of a READ_VALUES answer: its READ_DONE, then one VALUE record per value looked up (`None` when
 /// nothing lives at that address). With no values it is the size of a bare READ_DONE.
-pub(crate) fn read_room<'v>(values: impl Iterator<Item = Option<&'v [u8]>>) -> usize {
+pub(crate) fn read_room<'v>(values: impl Iterator<Item = Option<&'v [u8]>>) -> Result<usize, Fail> {
     let mut room = sized(size_of::<wire::ReadDone>());
     for value in values {
         let body = size_of::<wire::ValueRec>() + value.map_or(0, <[u8]>::len);
         room = room.saturating_add(sized(body));
+        if room > OUT_MAX {
+            return Err(limit());
+        }
     }
-    room
+    Ok(room)
 }
 
 fn stage<T>(into: &mut Vec<T>, item: T) -> Result<(), Fail> {
@@ -203,8 +261,11 @@ impl State {
             .map(|value| value.as_slice())
     }
 
-    /// The generation of `namespace`: the nonzero record `commit` keeps for it, or 0 when it was never mutated.
+    /// Scan generations start at zero. Only the metadata namespace keeps its counter outside the records.
     fn generation(&self, namespace: [u8; 16]) -> Result<u64, Fail> {
+        if namespace == wire::GENERATION_NS {
+            return Ok(self.metadata_generation);
+        }
         match self.get(wire::GENERATION_NS, &namespace) {
             None => Ok(0),
             Some(bytes) => {
@@ -226,20 +287,24 @@ impl State {
 
     /// Records one evaluated verdict over the slot's last one, reserving first so nothing is half written.
     fn record(&mut self, writer: [u8; 16], slot: u32, row: SlotRow) -> Result<(), Fail> {
+        let mut new_rows = None;
         let rows = match self.slots.get_mut(&writer) {
             Some(rows) => rows,
-            None => {
-                self.slots.try_reserve(1).map_err(|_| limit())?;
-                self.slots.entry(writer).or_default()
-            }
+            None => new_rows.insert(Vec::new()),
         };
         let index = slot as usize;
         if rows.len() <= index {
+            #[cfg(test)]
+            allocation_tests::reserve_slots()?;
             rows.try_reserve(index + 1 - rows.len())
                 .map_err(|_| limit())?;
             rows.resize(index + 1, None);
         }
         rows[index] = Some(row);
+        if let Some(rows) = new_rows {
+            self.slots.try_reserve(1).map_err(|_| limit())?;
+            self.slots.insert(writer, rows);
+        }
         Ok(())
     }
 }
@@ -315,6 +380,8 @@ impl Engine {
         now: impl FnOnce() -> u64,
         out: &mut Values,
     ) -> Result<(), Fail> {
+        #[cfg(test)]
+        let mut out = compat_tests::Observed(out);
         self.bind(head.dataset)?;
         let state = self.guard()?;
         let now = now();
@@ -325,7 +392,7 @@ impl Engine {
             authority: self.authority,
         };
         if !permits(&head.guard, now)? {
-            out.reserve(read_room(std::iter::empty()));
+            out.reserve(read_room(std::iter::empty())?);
             return out.done(&done(wire::READ_TIME_GUARD_FAILED));
         }
         let records: &State = &state;
@@ -335,7 +402,7 @@ impl Engine {
             for (place, (namespace, key)) in few.iter_mut().zip(head.addresses()) {
                 *place = records.get(namespace, key);
             }
-            out.reserve(read_room(few.iter().take(count).copied()));
+            out.reserve(read_room(few.iter().take(count).copied())?);
             out.done(&done(wire::READ_VALUES))?;
             for value in few.iter().take(count) {
                 out.value(*value)?;
@@ -345,7 +412,7 @@ impl Engine {
                 head.addresses()
                     .map(move |(namespace, key)| records.get(namespace, key))
             };
-            out.reserve(read_room(values()));
+            out.reserve(read_room(values())?);
             out.done(&done(wire::READ_VALUES))?;
             for value in values() {
                 out.value(value)?;
@@ -357,6 +424,8 @@ impl Engine {
     /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value, and no more than the
     /// [`OUT_MAX`] answer holds), NEXT when more remain, written to the answer, reserved at its exact size.
     pub(crate) fn scan(&self, head: &Scan<'_>, out: &mut Rows) -> Result<(), Fail> {
+        #[cfg(test)]
+        let mut out = compat_tests::Observed(out);
         let (prefix, after) = (head.prefix, head.after);
         if head.unknown_flags {
             return Err(wire::Bad::Malformed.fail());
@@ -371,7 +440,7 @@ impl Engine {
                 "a scan needs a nonzero page and, when continued, the generation it started at",
             ));
         }
-        let state = self.guard()?;
+        let mut state = self.guard()?;
         let generation = state.generation(head.namespace)?;
         let mut room = sized(size_of::<wire::ScanDone>());
         if !allow_change && pinned && head.generation != generation {
@@ -383,48 +452,32 @@ impl Engine {
             })?;
             return Ok(());
         }
+        let state = &mut *state;
         let table = state.records.get(&head.namespace);
-        // Keep at most one page and one lookahead. Every distinct key except the empty key costs at
-        // least one byte. For a nonempty prefix every matching key costs at least its length.
-        let byte_rows = if prefix.is_empty() {
-            max_bytes.saturating_add(1)
-        } else {
-            max_bytes / prefix.len()
+        if let Some(table) = table.filter(|_| !state.scan_indexes.contains_key(&head.namespace)) {
+            state.scan_indexes.try_reserve(1).map_err(|_| limit())?;
+            state
+                .scan_indexes
+                .insert(head.namespace, ScanIndex::build(table)?);
+        }
+        let empty = ScanIndex::default();
+        let index = state.scan_indexes.get(&head.namespace).unwrap_or(&empty);
+        let matches = index.matching(prefix, after);
+        let value_at = |key: &[u8]| {
+            table
+                .and_then(|t| t.get(key))
+                .map(|value| value.as_slice())
+                .ok_or_else(corrupt)
         };
-        // Every row costs at least an empty ROW record of the answer, so no page holds more than this many.
-        let reply_rows = OUT_MAX / sized(size_of::<wire::RowRec>());
-        let keep = table
-            .map_or(0, HashMap::len)
-            .min(max_rows.min(byte_rows).min(reply_rows).saturating_add(1));
-        let mut heap: BinaryHeap<(&[u8], &[u8])> = BinaryHeap::new();
-        if prefix.is_empty() && after.is_none() {
-            heap.try_reserve_exact(keep).map_err(|_| limit())?;
-        }
-        for (key, value) in table.into_iter().flatten() {
-            if key.starts_with(prefix) && after.is_none_or(|a| key.as_slice() > a) {
-                if heap.len() < keep {
-                    // Filtered scans allocate only as matches arrive, up to the same page bound.
-                    if heap.len() == heap.capacity() {
-                        let grow = heap.len().max(4).min(keep - heap.len());
-                        heap.try_reserve_exact(grow).map_err(|_| limit())?;
-                    }
-                    heap.push((key.as_slice(), value.as_slice()));
-                } else if let Some(mut largest) = heap.peek_mut() {
-                    if key.as_slice() < largest.0 {
-                        *largest = (key.as_slice(), value.as_slice());
-                    }
-                }
-            }
-        }
-        // Ascending, in the heap's own buffer; the page is its leading rows.
-        let matches = heap.into_sorted_vec();
         let mut used = 0usize;
         let mut rows = 0usize;
-        for (key, value) in &matches {
+        for range in matches.iter().take(max_rows) {
+            let key = index.key(range);
+            let value = value_at(key)?;
             let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
             let row_room = sized(size_of::<wire::RowRec>().saturating_add(size));
             // `room` never passes OUT_MAX, so the subtraction cannot wrap.
-            if rows == max_rows || size > max_bytes - used || row_room > OUT_MAX - room {
+            if size > max_bytes - used || row_room > OUT_MAX - room {
                 break;
             }
             used += size;
@@ -434,19 +487,17 @@ impl Engine {
         // When rows remain, NEXT must fit too: give back the page's last rows until it does. Dropping a row with
         // a short key can leave one with a longer key last, so this loops.
         while rows > 0 && rows < matches.len() {
-            let Some((last, value)) = matches.get(rows - 1) else {
-                break;
-            };
+            let last = index.key(&matches[rows - 1]);
             if sized(last.len()) <= OUT_MAX - room {
                 break;
             }
-            room -= sized(size_of::<wire::RowRec>() + last.len() + value.len());
+            room -= sized(size_of::<wire::RowRec>() + last.len() + value_at(last)?.len());
             rows -= 1;
         }
         let (page, rest) = matches.split_at(rows);
         let cursor = match (page.last(), rest.is_empty()) {
             (_, true) => None,
-            (Some((last, _)), false) => Some(*last),
+            (Some(last), false) => Some(index.key(last)),
             (None, false) => {
                 return Err(invalid(
                     "one row is larger than the scan's max_bytes or the reply limit, so no page can hold it",
@@ -466,8 +517,9 @@ impl Engine {
             },
             generation,
         })?;
-        for (key, value) in page {
-            out.row(key, value)?;
+        for range in page {
+            let key = index.key(range);
+            out.row(key, value_at(key)?)?;
         }
         if let Some(last) = cursor {
             out.next(last)?;
@@ -564,34 +616,32 @@ impl Engine {
             mut first,
             mut tables,
         } = std::mem::take(&mut state.scratch);
-        // Whether a delete or range delete came earlier in this commit: after one, a PUT cannot count on its table
-        // still holding its key when it is applied, so it stages its own copy (`owned_key`).
-        let mut deleted_before = false;
+        if !mutations.is_empty() && state.metadata_generation == u64::MAX {
+            return Err(invalid(
+                "the generation namespace's scan counter is exhausted",
+            ));
+        }
         for m in mutations {
-            let is_put = m.tag == wire::MUTATION_PUT;
-            let key = if is_put {
-                owned_key(&state, m.namespace, m.key, deleted_before)?
-            } else {
-                None
+            let count = match put_counts.get_mut(&m.namespace) {
+                Some(count) => count,
+                None => {
+                    put_counts.try_reserve(1).map_err(|_| limit())?;
+                    put_counts.entry(m.namespace).or_default()
+                }
             };
-            // Only a PUT that stages its own key can add an entry; one replaced in place needs no table room.
-            let inserts = usize::from(key.is_some());
-            if let Some(count) = put_counts.get_mut(&m.namespace) {
-                *count += inserts;
-            } else {
-                put_counts.try_reserve(1).map_err(|_| limit())?;
-                put_counts.insert(m.namespace, inserts);
-            }
-            if is_put {
+            if m.tag == wire::MUTATION_PUT {
+                let key = owned_key(&state, m.namespace, m.key, count.deleted_before)?;
+                count.inserts += usize::from(key.is_some());
                 stage(&mut puts, (key, held(m.value)?))?;
             } else {
-                deleted_before = true;
+                // Only a delete in this namespace can remove a key before its PUT.
+                count.deleted_before = true;
             }
         }
         // A namespace mutated for the first time gets its generation record; every later one advances in place.
         let mut new_tables = 0;
-        for (ns, &count) in &put_counts {
-            if count > 0 && !state.records.contains_key(ns) {
+        for (ns, count) in &put_counts {
+            if count.inserts > 0 && !state.records.contains_key(ns) {
                 new_tables += 1;
             }
             match state.generation(*ns)? {
@@ -614,7 +664,8 @@ impl Engine {
                 tables.push((wire::GENERATION_NS, table));
             }
         }
-        for (ns, &count) in &put_counts {
+        for (ns, count) in &put_counts {
+            let count = count.inserts;
             if count > 0 {
                 if let Some(table) = state.records.get_mut(ns) {
                     table.try_reserve(count).map_err(|_| limit())?;
@@ -695,6 +746,12 @@ impl Engine {
             }
         }
         drop(staged);
+        if !put_counts.is_empty() {
+            state.metadata_generation += 1;
+        }
+        if !first.is_empty() {
+            state.scan_indexes.remove(&wire::GENERATION_NS);
+        }
         if let Some(generations) = state.records.get_mut(&wire::GENERATION_NS) {
             for ns in put_counts.keys() {
                 if let Some(bytes) = generations
@@ -711,7 +768,10 @@ impl Engine {
         // A namespace its deletes emptied is dropped, so its table's peak capacity goes back and a later scan
         // or range delete walks nothing. Removal never allocates; an absent table reads as an empty one. One
         // its deletes only thinned gives back what it no longer holds (`thin`).
-        for ns in put_counts.keys() {
+        for (ns, count) in &put_counts {
+            if count.inserts > 0 || count.deleted_before {
+                state.scan_indexes.remove(ns);
+            }
             let emptied = match state.records.get_mut(ns) {
                 Some(table) => {
                     thin(table);
