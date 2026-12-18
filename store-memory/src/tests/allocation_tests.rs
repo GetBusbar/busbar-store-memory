@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Refuse immediately before the adapter's retained-value allocation. This proves the
+//! Refuse immediately before a retained-value or slot allocation. This proves the
 //! caller's no-effect failure path, not an actual OS allocation denial.
 
 use super::*;
@@ -11,6 +11,14 @@ use std::cell::Cell;
 
 thread_local! {
     static COPIES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    static REFUSE_SLOTS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn reserve_slots() -> Result<(), Fail> {
+    if REFUSE_SLOTS.take() {
+        return Err(limit());
+    }
+    Ok(())
 }
 
 struct Refusal(Option<usize>);
@@ -97,6 +105,26 @@ fn request(slot: u32, replacements: bool) -> Reply {
 }
 
 #[test]
+fn a_failed_first_slot_reservation_leaves_no_writer_or_mutation() {
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    let req = request(3, false);
+    REFUSE_SLOTS.set(true);
+    let fail = engine
+        .commit_req(req.as_bytes(), [8; 32], || 100)
+        .unwrap_err();
+    assert_eq!(fail.code(), failed::F_LIMIT);
+    {
+        let state = engine.guard().unwrap();
+        assert!(!state.slots.contains_key(&WRITER));
+        assert!(state.records.is_empty());
+        assert_eq!(state.metadata_generation, 0);
+    }
+    let retry = engine.commit_req(req.as_bytes(), [8; 32], || 101).unwrap();
+    assert_eq!((retry.code, retry.observed_at), (wire::COMMIT_APPLIED, 101));
+    assert_eq!(engine.guard().unwrap().slot_row(WRITER, 3).unwrap().seq, 1);
+}
+
+#[test]
 fn retained_copy_refusal_leaves_records_slots_and_generations_unchanged() {
     // Two mutation values, then the generation value of the namespace mutated for the first time (the other
     // namespace's generation record exists and advances in place, with no value to copy).
@@ -156,6 +184,38 @@ fn copy_refusal_scope_restores_after_unwind() {
     });
     assert!(result.is_err());
     assert!(reserve_value().is_ok());
+}
+
+#[test]
+fn a_delete_elsewhere_does_not_reserve_space_for_an_overwrite() {
+    use hotpath_tests::{commit, delete, put};
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    let mut slot = 0u32;
+    let full = loop {
+        let key = slot.to_le_bytes();
+        assert_eq!(
+            commit(&engine, slot, &[put(FIRST, &key, b"v")]),
+            wire::COMMIT_APPLIED
+        );
+        slot += 1;
+        let state = engine.guard().unwrap();
+        let table = &state.records[&FIRST];
+        if table.len() == table.capacity() {
+            break table.capacity();
+        }
+    };
+    let key = 0u32.to_le_bytes();
+    assert_eq!(
+        commit(
+            &engine,
+            slot,
+            &[delete(SECOND, &key), put(FIRST, &key, b"new")]
+        ),
+        wire::COMMIT_APPLIED
+    );
+    let state = engine.guard().unwrap();
+    assert_eq!(state.get(FIRST, &key), Some(b"new".as_slice()));
+    assert_eq!(state.records[&FIRST].capacity(), full);
 }
 
 #[test]

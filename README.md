@@ -17,7 +17,7 @@ The ephemeral in-memory `kind: store` backend for Busbar 1.6.0. It is linked int
 | Durability | Ephemeral. Everything lives in RAM and is lost on restart. The plugin declares `FB_EPHEMERAL`, and `info` answers `DUR_EPHEMERAL`. |
 | Primitives | `read`, `scan`, `commit`, `clock`, `info` |
 | Reads | Coherent reads over the current dataset. |
-| Scans | Scans return ordered pages. A continuation is checked against the dataset generation. If the request sets `SCAN_FLAG_ALLOW_CHANGE`, the continuation may cross a generation change even when the request supplies a generation. |
+| Scans | Scans return ordered pages. A continuation checks the scanned namespace's generation. For `GENERATION_NS`, the scan generation advances once per commit that changes generation records. `SCAN_FLAG_ALLOW_CHANGE` permits a continuation across a generation change even when the request supplies a generation. |
 | Commit | Atomic commit (STORE-TRANSACTIONS M1) covering the slot record, fences, time guard, predicates and mutations. |
 | Clock | Authoritative store clock. |
 | Values | Opaque to the store. Values are wiped when dropped. |
@@ -70,7 +70,7 @@ The [Plugin Guide](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md
 The 1.5.5 store never persisted anything, so there is no database to migrate. The store converts its own settings in `open` on every load path: boot, reload and admin install. The rules are in [`store-memory/src/migrate.rs`](store-memory/src/migrate.rs):
 
 - **Unknown keys:** A settings bag written for 1.5.5 was never read. Every key in it except `input_budget_bytes` is dropped, with one log line per key that names the key only.
-- **Below-floor budget:** An `input_budget_bytes` below `max_out` is dropped so that an upgraded config always opens. Its warning names the rejected value and `max_out`.
+- **Below-floor budget** — The store treats settings as legacy only if it removes at least one unknown key. In that case it also drops a positive `input_budget_bytes` below `max_out` and logs both numbers. If `input_budget_bytes` is the only key, it must be at least 16777216 bytes (16 MiB). Otherwise `open` and `check` refuse the configuration.
 - **Malformed budget:** A malformed `input_budget_bytes` fails parsing before any cleanup, and `open` refuses it as config.
 - **Settled bag:** The canonical bag goes back to core through `Open::settled`. Opening an already-canonical bag changes nothing.
 
