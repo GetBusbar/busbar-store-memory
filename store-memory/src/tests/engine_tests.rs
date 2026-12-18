@@ -1023,7 +1023,53 @@ fn mixed_namespace_plan_preserves_mutation_input_order_and_unique_generations() 
         try_scan(&e, wire::GENERATION_NS, b"", None, None, 10, u64::MAX)
             .unwrap()
             .generation,
-        0
+        1,
+        "one commit changed both generation records"
+    );
+}
+
+#[test]
+fn a_pinned_generation_scan_detects_an_intervening_record_update() {
+    let e = engine();
+    let metadata = wire::GENERATION_NS;
+    let seed = candidate(
+        1,
+        1,
+        vec![put(b"k", b"old"), Mutation::Delete(OTHER, b"x".to_vec())],
+    );
+    assert_eq!(code(&e, &seed, 100), wire::COMMIT_APPLIED);
+    let first = try_scan(&e, metadata, b"", None, None, 1, u64::MAX).unwrap();
+    assert_eq!(first.next.as_deref(), Some(OTHER.as_slice()));
+    let tail = || {
+        try_scan(
+            &e,
+            metadata,
+            b"",
+            first.next.as_deref(),
+            Some(first.generation),
+            1,
+            u64::MAX,
+        )
+        .unwrap()
+    };
+    assert_eq!(code(&e, &seed, 101), wire::COMMIT_APPLIED);
+    assert_eq!(
+        tail().rows,
+        vec![(NS.to_vec(), 1u64.to_le_bytes().to_vec())]
+    );
+    let update = candidate(2, 2, vec![put(b"k", b"new")]);
+    assert_eq!(code(&e, &update, 102), wire::COMMIT_APPLIED);
+    let stale = tail();
+    assert_eq!(stale.code, wire::SCAN_STALE);
+    assert_eq!(stale.generation, first.generation + 1);
+    assert!(stale.rows.is_empty() && stale.next.is_none());
+    let current = try_scan(&e, metadata, b"", None, None, 10, u64::MAX).unwrap();
+    assert_eq!(
+        current.rows,
+        vec![
+            (OTHER.to_vec(), 1u64.to_le_bytes().to_vec()),
+            (NS.to_vec(), 2u64.to_le_bytes().to_vec())
+        ]
     );
 }
 

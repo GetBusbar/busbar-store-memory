@@ -159,6 +159,38 @@ fn copy_refusal_scope_restores_after_unwind() {
 }
 
 #[test]
+fn a_delete_elsewhere_does_not_reserve_space_for_an_overwrite() {
+    use hotpath_tests::{commit, delete, put};
+    let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
+    let mut slot = 0u32;
+    let full = loop {
+        let key = slot.to_le_bytes();
+        assert_eq!(
+            commit(&engine, slot, &[put(FIRST, &key, b"v")]),
+            wire::COMMIT_APPLIED
+        );
+        slot += 1;
+        let state = engine.guard().unwrap();
+        let table = &state.records[&FIRST];
+        if table.len() == table.capacity() {
+            break table.capacity();
+        }
+    };
+    let key = 0u32.to_le_bytes();
+    assert_eq!(
+        commit(
+            &engine,
+            slot,
+            &[delete(SECOND, &key), put(FIRST, &key, b"new")]
+        ),
+        wire::COMMIT_APPLIED
+    );
+    let state = engine.guard().unwrap();
+    assert_eq!(state.get(FIRST, &key), Some(b"new".as_slice()));
+    assert_eq!(state.records[&FIRST].capacity(), full);
+}
+
+#[test]
 fn an_overwrite_stages_no_key_copy_and_a_put_after_a_delete_brings_its_own() {
     use hotpath_tests::{commit, delete, put};
     let engine = Engine::new(DATASET, [6; 16], [7; 16], usize::MAX);
